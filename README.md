@@ -51,6 +51,28 @@ mix test
 mix test --include zenoh
 ```
 
+## トラブルシューティング
+
+### `zenohd` を誤って複数起動してしまった場合
+
+`zenohd_storage.json5` は `tcp/0.0.0.0:7447` に固定で listen するため、同じ設定で
+`zenohd` をもう一つ起動しようとすると OS の TCP bind の性質上 `Address already
+in use` で失敗する（最初に起動していた方はそのまま無事に動き続ける）。ただし
+その失敗に気づかないまま操作してしまうと分かりにくいので、起動前に既存プロセス
+の有無を確認するとよい。
+
+```sh
+pgrep -fl zenohd
+# または
+lsof -nP -iTCP:7447 -sTCP:LISTEN
+```
+
+`-c zenohd_storage.json5` を付け忘れて別設定（デフォルトの peer モード）で
+`zenohd` を起動してしまった場合は、ポートが衝突しないため両方起動したままに
+なり得る。`MigSVtree.ZenohConfig` はクライアント側を常に `tcp/127.0.0.1:7447`
+に固定接続しているため、実際に使われるのは `zenohd_storage.json5` で起動した
+方のみで、もう一方は無害な迷子プロセスになるが、気づいたら `kill` しておくこと。
+
 ## Installation
 
 If [available in Hex](https://hex.pm/docs/publish), the package can be installed

@@ -161,7 +161,7 @@ defmodule MigSVtree.MigtreeScenariosTest do
     end
   end
 
-  test "test15: a SupTree topology and a GenServer module can be round-tripped through Handoff.put_module/get_module and put_term/get_term, then used to rebuild a working tree, for every static/dynamic combination of root and mid" do
+  test "test15: a SupTree topology and a GenServer module can be round-tripped through Handoff.put_module_and_term/get_module_and_term, then used to rebuild a working tree, for every static/dynamic combination of root and mid" do
     for root_kind <- [:supervisor, :dynsupervisor], mid_kind <- [:supervisor, :dynsupervisor] do
       root_name = unique_name()
       mid_name = unique_name()
@@ -182,16 +182,24 @@ defmodule MigSVtree.MigtreeScenariosTest do
             ]}
          ]}
 
-      assert :ok = Handoff.put_module(HandoffCounter)
-      assert :ok = Handoff.put_term(topology_key, topology)
+      # put_module/1 + put_term/2 を別々に呼ぶと、module 名だけをキーにする
+      # put_module の性質上、同じモジュールを同時に扱う別サイクルと衝突し得る。
+      # put_module_and_term/3 なら1回の put/get で束ねられ、呼び出し側が
+      # 指定する key で一意になるので衝突しない。
+      assert :ok = Handoff.put_module_and_term(topology_key, HandoffCounter, topology)
 
-      assert {:ok, %{module: HandoffCounter, binary: binary, filename: filename}} =
-               Handoff.get_module(HandoffCounter)
+      assert {:ok,
+              %{
+                module: HandoffCounter,
+                binary: binary,
+                filename: filename,
+                term: received_topology
+              }} =
+               Handoff.get_module_and_term(topology_key)
 
       :code.purge(HandoffCounter)
       :code.load_binary(HandoffCounter, filename, binary)
 
-      assert {:ok, received_topology} = Handoff.get_term(topology_key)
       assert received_topology == topology
 
       {:ok, root_pid} = SupTree.start_link(received_topology)

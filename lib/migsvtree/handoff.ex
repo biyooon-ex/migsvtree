@@ -4,6 +4,7 @@ defmodule MigSVtree.Handoff do
   @state_key_prefix "#{__MODULE__}/state"
   @module_key_prefix "#{__MODULE__}/module"
   @term_key_prefix "#{__MODULE__}/term"
+  @bundle_key_prefix "#{__MODULE__}/bundle"
   @get_timeout_ms 3_000
 
   def start_link(_opts \\ []), do: GenServer.start_link(__MODULE__, nil, name: __MODULE__)
@@ -78,6 +79,42 @@ defmodule MigSVtree.Handoff do
   @spec get_term(term()) :: {:ok, term()} | {:error, term()}
   def get_term(key), do: GenServer.call(__MODULE__, {:get_term, key})
 
+  @doc """
+  `module` のコンパイル済みバイトコードと、任意の `term` を1つのエントリに
+  まとめて Zenoh に put する。
+
+  `put_module/1` + `put_term/2` を別々に呼ぶ代わりにこちらを使うと、2回の
+  呼び出しの間に別の呼び出し元の put_module/put_term が割り込む余地がなくなる
+  (`put_module/1` は `module` 自体をキーにするため、同じモジュールを同時に
+  引き渡す別サイクルと衝突し得るが、こちらは `put_term/2` と同様 `key` を
+  呼び出し側が指定するので、キーを分ければ衝突しない)。
+  """
+  @spec put_module_and_term(term(), module(), term()) :: :ok | {:error, term()}
+  def put_module_and_term(key, module, term),
+    do: GenServer.call(__MODULE__, {:put_module_and_term, key, module, term})
+
+  @doc """
+  put_module_and_term で送られたモジュールと term を取得する。`get_module/1`
+  と同様 `{module, binary, filename}` に加え `version`/`hash` を含み、さらに
+  `term` フィールドで一緒に送られた値を返す。get_module/get_term と同様、
+  読み取りに成功したら Zenoh 側のエントリを削除する (ベストエフォート)。
+
+  該当するものが無ければ `{:error, :not_found}`、get 自体が失敗したら
+  `{:error, reason}` を返す。
+  """
+  @spec get_module_and_term(term()) ::
+          {:ok,
+           %{
+             module: module(),
+             binary: binary(),
+             filename: charlist() | String.t(),
+             version: binary(),
+             hash: binary(),
+             term: term()
+           }}
+          | {:error, term()}
+  def get_module_and_term(key), do: GenServer.call(__MODULE__, {:get_module_and_term, key})
+
   @impl true
   def init(nil) do
     Process.flag(:trap_exit, true)
@@ -124,21 +161,12 @@ defmodule MigSVtree.Handoff do
   @impl true
   def handle_call({:put_module, module}, _from, session_id) do
     result =
-      case :code.get_object_code(module) do
-        {^module, binary, filename} ->
-          payload =
-            :erlang.term_to_binary(%{
-              module: module,
-              binary: binary,
-              filename: filename,
-              version: apply(module, :__info__, [:md5]),
-              hash: :crypto.hash(:sha256, binary)
-            })
+      case object_code_map(module) do
+        {:ok, map} ->
+          ZenohAckPut.put(session_id, module_key_expr(module), :erlang.term_to_binary(map))
 
-          ZenohAckPut.put(session_id, module_key_expr(module), payload)
-
-        :error ->
-          {:error, :not_loaded}
+        {:error, reason} ->
+          {:error, reason}
       end
 
     {:reply, result, session_id}
@@ -168,6 +196,44 @@ defmodule MigSVtree.Handoff do
     {:reply, result, session_id}
   end
 
+  @impl true
+  def handle_call({:put_module_and_term, key, module, term}, _from, session_id) do
+    result =
+      case object_code_map(module) do
+        {:ok, map} ->
+          payload = :erlang.term_to_binary(Map.put(map, :term, term))
+          ZenohAckPut.put(session_id, bundle_key_expr(key), payload)
+
+        {:error, reason} ->
+          {:error, reason}
+      end
+
+    {:reply, result, session_id}
+  end
+
+  @impl true
+  def handle_call({:get_module_and_term, key}, _from, session_id) do
+    result = fetch_and_delete(session_id, bundle_key_expr(key))
+    {:reply, result, session_id}
+  end
+
+  defp object_code_map(module) do
+    case :code.get_object_code(module) do
+      {^module, binary, filename} ->
+        {:ok,
+         %{
+           module: module,
+           binary: binary,
+           filename: filename,
+           version: apply(module, :__info__, [:md5]),
+           hash: :crypto.hash(:sha256, binary)
+         }}
+
+      :error ->
+        {:error, :not_loaded}
+    end
+  end
+
   defp fetch_and_delete(session_id, key_expr) do
     case Zenohex.Session.get(session_id, key_expr, @get_timeout_ms, consolidation: :latest) do
       {:ok, replies} ->
@@ -191,4 +257,5 @@ defmodule MigSVtree.Handoff do
   defp state_key_expr(name), do: "#{@state_key_prefix}/#{name}"
   defp module_key_expr(module), do: "#{@module_key_prefix}/#{module}"
   defp term_key_expr(key), do: "#{@term_key_prefix}/#{key}"
+  defp bundle_key_expr(key), do: "#{@bundle_key_prefix}/#{key}"
 end

@@ -43,6 +43,37 @@ defmodule MigSVtree.HandoffTest do
     assert_eventually({:error, :not_found}, fn -> Handoff.get_module(MigSVtree.SupTree) end)
   end
 
+  test "put_module_and_term/get_module_and_term transfers bytecode and a term as a single entry, then deletes it" do
+    key = unique_name()
+    assert :ok = Handoff.put_module_and_term(key, MigSVtree.SupTree, %{topology: :example})
+
+    assert {:ok,
+            %{
+              module: MigSVtree.SupTree,
+              binary: binary,
+              filename: _filename,
+              term: %{topology: :example}
+            }} = Handoff.get_module_and_term(key)
+
+    assert is_binary(binary)
+    assert_eventually({:error, :not_found}, fn -> Handoff.get_module_and_term(key) end)
+  end
+
+  test "put_module_and_term keyed separately does not clobber a concurrent transfer of the same module" do
+    key_a = unique_name()
+    key_b = unique_name()
+
+    assert :ok = Handoff.put_module_and_term(key_a, MigSVtree.SupTree, :payload_a)
+    assert :ok = Handoff.put_module_and_term(key_b, MigSVtree.SupTree, :payload_b)
+
+    assert {:ok, %{term: :payload_a}} = Handoff.get_module_and_term(key_a)
+    assert {:ok, %{term: :payload_b}} = Handoff.get_module_and_term(key_b)
+  end
+
+  test "get_module_and_term returns :not_found for a key that was never put" do
+    assert {:error, :not_found} = Handoff.get_module_and_term(unique_name())
+  end
+
   defp unique_name, do: :"handoff_test_#{System.unique_integer([:positive])}"
 
   defp assert_eventually(expected, fun, retries \\ 20) do

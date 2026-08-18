@@ -151,6 +151,97 @@ migsvtree のコードを git push した後、Phase 5 で挙げていた「`tes
   **22件全てパス**、複数シードで安定。
 - `mix compile --warnings-as-errors`: 警告ゼロ。
 
+## 2026-08-18: 運用・並行性に関する3つの懸念への対応
+
+git push 後、ユーザーが実際にテストを動かしてみて `lib/migsvtree/handoff.ex` を
+見ながら3つの懸念を挙げた。実装前に意見とプランを提示し、合意した範囲で対応した。
+
+### 懸念1: `zenohd` を手動運用で複数起動してしまったらどうなるか
+
+`zenohd_storage.json5` は `tcp/0.0.0.0:7447` に固定 listen するため、同じ設定で
+2つ目を起動しようとすると OS の TCP bind の性質上 `Address already in use` で
+失敗する（1つ目は無事に動き続ける）。`-c zenohd_storage.json5` を付け忘れて
+別設定（peer モード）で起動した場合はポート衝突しないため両方起動し得るが、
+`MigSVtree.ZenohConfig` はクライアント側を常に `tcp/127.0.0.1:7447` に固定
+接続しているため、実際に使われるのは常に `zenohd_storage.json5` 側のみで、
+もう一方は無害な迷子プロセスになる。
+
+→ コード側の問題ではないと判断し、**README にトラブルシューティング節を追加**
+（`pgrep -fl zenohd` / `lsof -nP -iTCP:7447 -sTCP:LISTEN` での確認方法を明記）。
+
+### 懸念2: `put_module` と `put_term`(`put_state`) を別々に呼ぶことによるレース
+
+実在する設計上の穴だと判断した。`put_state`/`put_term` は呼び出し側が指定する
+キー（プロセス名や任意の `key`）で一意にする健全な設計だが、`put_module` は
+**モジュール名そのものをキーにする**ため呼び出し側がキーを選べず、同じモジュール
+を同時に扱う独立した2つの引き渡しサイクルが衝突し得る。加えて `put_module` →
+`put_term` の2回の呼び出しの間に、別の呼び出し元の put が割り込む余地もある。
+
+→ **`Handoff.put_module_and_term/3` と `get_module_and_term/1` を新規追加**
+（`lib/migsvtree/handoff.ex`）。モジュールのバイトコードと任意の `term` を
+1回の put/get・呼び出し側が指定する1つの `key` にまとめることで、複数回の
+呼び出しの間の割り込みの余地をなくし、かつキーの衝突も呼び出し側の責任で
+回避できるようにした。既存の `put_module`/`get_module`/`put_term`/`get_term`
+は非破壊で維持。内部的には `:code.get_object_code/1` によるモジュール抽出
+ロジックを `object_code_map/1` private helper に共通化し、`put_module` と
+`put_module_and_term` の両方から使うようにした。
+
+`test/migsvtree/handoff_test.exs` に新関数のユニットテスト（往復確認、
+異なるキーなら同一モジュールの並行転送が衝突しないことの確認、not_found ケース）
+を追加し、`test/migsvtree/migtree_scenarios_test.exs` の `test15` を
+`put_module` + `put_term` の2回呼び出しから `put_module_and_term` の1回呼び出しへ
+更新した。
+
+### 懸念3: pull (`get`) より push (subscribe) の方が良いのでは
+
+方向性として同意。`Zenohex.Session.declare_subscriber/4`
+（`deps/zenohex/lib/zenohex/session.ex:353`）を確認したところ、指定した pid に
+put/delete イベントが `%Zenohex.Sample{}` として直接メッセージ配送されることが
+分かった（コールバック関数ではなくメッセージベースなので、`GenServer` の
+`handle_info` や単純な `receive` と自然に組み合わせられる）。
+
+ポーリング（sleep してリトライ）よりレース窓が狭く無駄がないという点でユーザー
+の指摘は正しいが、実装には注意点がある: `Handoff` は単一 GenServer で全 put/get
+を直列処理しているため、**待受け (blocking receive) を Handoff 自身の
+`handle_call` の中でやると、待っている間は他の呼び出し元の put/get 全部が
+詰まる**。そのため待受けは Handoff の外（呼び出し元プロセス自身）で行い、
+Handoff 側は「指定 pid 宛てに subscriber を declare する」薄い操作だけを
+担当する設計にすべき、と結論づけた。
+
+**今回は設計のみに留め、実装は次回以降に持ち越すことでユーザーと合意した。**
+想定するシグネチャと内部フロー（今後の実装の出発点）:
+
+```elixir
+@spec await_term(key :: term(), timeout_ms :: pos_integer()) ::
+        {:ok, term()} | {:error, :timeout | term()}
+def await_term(key, timeout_ms \\ 5_000)
+
+@spec await_module(module(), timeout_ms :: pos_integer()) ::
+        {:ok, %{module: module(), binary: binary(), filename: charlist() | String.t(), version: binary(), hash: binary()}}
+        | {:error, :timeout | term()}
+def await_module(module, timeout_ms \\ 5_000)
+```
+
+1. 既存の `get_term`/`get_module` 相当で即時チェック（待ち始める前に既に put
+   済みのケースを拾う）。
+2. 無ければ、Handoff に「この key_expr の subscriber を呼び出し元 pid 宛てに
+   declare して」と依頼する（軽い同期呼び出し）。
+3. 呼び出し元プロセス自身が `receive` でタイムアウト付き待受けをする
+   （Handoff の GenServer はブロックしない）。
+4. 通知が来たら改めて `get` し直す（通知後も別の受信者に先に取られる可能性が
+   あるため）。
+5. subscriber を undeclare して結果を返す。
+
+`put_module_and_term`/`get_module_and_term` と組み合わせた
+`await_module_and_term` も同様の形で作れる見込み。
+
+### 検証結果
+
+- `mix test`（デフォルト、`:zenoh` 除外）: 既存テストに影響なし。
+- ローカルで `zenohd` を起動し `mix test --include zenoh`: 新規テストを含め
+  全件パス、複数シードで安定。
+- `mix compile --warnings-as-errors`: 警告ゼロ。
+
 ## 未着手: Phase 4（migtree 側の書き換え）
 
 - `migtree/mix.exs` に `{:migsvtree, path: "../migsvtree"}` を追加し、`zenohex`/`zenohackput` の直接依存を削除。
