@@ -323,6 +323,97 @@ def await_module(module, timeout_ms \\ 5_000)
   全件パス、複数シードで安定。
 - `mix compile --warnings-as-errors`: 警告ゼロ。
 
+## 2026-08-19: SV tree のクロス BEAM ハンドオフをシンプルにする (put_handoff/await_handoff)
+
+ここまでの `Handoff`/`SupTree` の実装・テストは、migtree の `test15` を移植する
+形で進めてきたが、`test15` はテストの簡便さのために「1つのプロセス(1 BEAM)が
+put した直後に自分で get する」という書き方をしていた。ユーザーからこれが
+誤解を生んでおり、本来想定しているモデルからズレていると指摘があった。
+
+### 本来のモデル
+
+- `:afo` という BEAM VM と `:bar` という BEAM VM が別々に(場合によっては
+  インターネット越しに)動いており、両者は `zenohd` 経由で Zenoh 通信できる。
+- `:afo` 上で SV tree が稼働している。何らかの理由でこれを停止する必要が
+  生じたとき、ツリーを丸ごと `:bar` に引き継ぎ、全体として動作の連続性を
+  保ちたい。`:afo` の SV tree はルートから完全に停止することが前提。
+- `:bar` は最初から待ち受け状態でよく、**busy waiting はせず** Zenoh 経由の
+  push を待つ。`:afo` が put し、Zenoh がそれを伝えたら `:bar` はモジュールと
+  状態を受け取り、同じ木構造を再構成する。
+- DynamicSupervisor を含む場合に完全に同じ木構造にならない点は今回は
+  考慮しない。
+
+`Handoff` 自体は最初から Zenoh(ネットワーク)経由で動く設計だったので
+「別 BEAM 間で使えるか」自体はズレていなかった。ズレていたのは粒度で、
+`put_module`/`put_term`/`put_module_and_term` は「呼び出し側が把握している
+1つのモジュールと1つの値」を送る低レベルのプリミティブのままで、「SV tree
+全体(トポロジー + そこで使われている複数のモジュール)を1つの塊として渡す」
+という本来やりたいことを、呼び出し側(test15)が手作業で複数回の
+`put_module` 呼び出しに組み立て直している状態だった。また `await_term`/
+`await_module` の `timeout_ms` が `pos_integer()` 必須で、「`:bar` は起動
+直後からいつ来るか分からない handoff を無期限に待つ」というシナリオに
+対応していなかった。
+
+### ユーザーとの確認事項
+
+1. **状態 (state) は既存の `put_state`/`get_state` のまま**でよい(採用)。
+   `Supervisor.stop` のグレースフルシャットダウンで各ワーカーが自分の
+   `terminate/2` で `put_state` し、`:bar` 側で `SupTree.start_link/1` すれば
+   各 `init/1` が自分で `get_state` する、という今の仕組みがそのまま機能する
+   ため、`put_handoff` 側で状態を同期収集する必要はない。
+2. **単一モジュール版 (`put_module`/`get_module`/`put_module_and_term`/
+   `get_module_and_term`/`await_module`) は複数モジュール対応版に一本化する**
+   (採用)。単一モジュールを送りたい場合も `[Module]` と書けば済むため、
+   公開 API を1系統に保つ。
+
+### 実施内容
+
+- `lib/migsvtree/handoff.ex`:
+  - **削除**: `put_module/1`, `get_module/1`, `put_module_and_term/3`,
+    `get_module_and_term/1`, `await_module/2`。
+  - **追加**: `put_modules_and_term(key, modules :: [module()], term \\ nil)`,
+    `get_modules_and_term/1`, `await_modules_and_term(key, timeout \\
+    :infinity)`。モジュール**群**(リスト)+ 任意の term を1つのエントリに
+    まとめて put/get/await する。`await_modules_and_term/2` は
+    `await_term/2` と同じ「即時 get → 無ければ Handoff 自身が subscriber を
+    declare して push で起こされる」機構を再利用している。
+  - `await_term/2` を含む `await_*` 系のタイムアウトを `pos_integer()` から
+    `timeout()`(`:infinity` も許容)に変更。`Process.send_after` は
+    `timeout == :infinity` のときはスケジュールせず(`waiter.timer_ref` は
+    `nil` を許容)、`GenServer.call` に渡す外側タイムアウトも `:infinity`
+    のときは `:infinity` を渡すようにした。
+- `lib/migsvtree/sup_tree.ex`: `put_handoff(key, topology)` / `await_handoff(key,
+  timeout \\ :infinity)` を新設。`topology` を再帰的に辿り `:worker` ノードが
+  参照しているモジュールを自動収集して `Handoff.put_modules_and_term/3` に
+  渡す(呼び出し側でモジュールを手動で列挙する必要がなくなった)。
+  `await_handoff/2` は受け取った各モジュールを `:code.purge/1` →
+  `:code.load_binary/3` でロードしたうえで `{:ok, topology}` を返す(木の
+  起動自体は呼び出し側が行う)。
+- テスト:
+  - `test/migsvtree/handoff_test.exs`: 削除された関数のテストを外し、
+    `put_modules_and_term`/`get_modules_and_term`/`await_modules_and_term`
+    (即時取得・push で起こされる・`:infinity` タイムアウト)のテストに
+    置き換えた。
+  - `test/migsvtree/migtree_scenarios_test.exs` の `test15`: `Handoff.
+    put_module_and_term` + 手動 purge/load の組み立てを、`SupTree.
+    put_handoff/2` + `SupTree.await_handoff/2` を使う形に書き換え、
+    呼び出し側を大幅に簡潔にした。
+  - **新規** `test/migsvtree/sup_tree_handoff_test.exs`: `SupTree.put_handoff`/
+    `await_handoff` の基本動作に加えて、`:afo`/`:bar` のシナリオそのもの ―
+    **受け取り側が先に `await_handoff(key, :infinity)` で待ち始め、そのあとで
+    送り側が `put_handoff` する** ― を `Task` で2つの独立した「役」として
+    再現するテストを追加した。「1プロセスが put した直後に自分で get する」
+    という誤解を招く書き方を、実際のモデルにより近い形に置き換えている。
+- `README.md`: モジュール表を更新し、`:afo`/`:bar` のハンドオフ例を追記。
+
+### 検証結果
+
+- `mix test`(デフォルト、`:zenoh` 除外): 既存テストに影響なし。
+- ローカルで `zenohd` を起動し `mix test --include zenoh`(複数シード):
+  新規・更新テストを含め全件パス。「受け取り側が先に待ち始め、後から送る」
+  テストで実際に push 経由で解決されることを確認した。
+- `mix compile --warnings-as-errors`: 警告ゼロ。
+
 ## 未着手: Phase 4（migtree 側の書き換え）
 
 - `migtree/mix.exs` に `{:migsvtree, path: "../migsvtree"}` を追加し、`zenohex`/`zenohackput` の直接依存を削除。

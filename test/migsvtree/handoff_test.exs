@@ -24,7 +24,7 @@ defmodule MigSVtree.HandoffTest do
     key = unique_name()
     assert :ok = Handoff.put_term(key, %{hello: "world"})
     assert {:ok, %{hello: "world"}} = Handoff.get_term(key)
-    # Zenoh 上の削除 (fetch_and_delete) は結果整合的なため、即座に not_found に
+    # Zenoh 上の削除 (get_and_delete) は結果整合的なため、即座に not_found に
     # ならないことがある。数回リトライして最終的に反映されることを確認する。
     assert_eventually({:error, :not_found}, fn -> Handoff.get_term(key) end)
   end
@@ -33,45 +33,45 @@ defmodule MigSVtree.HandoffTest do
     assert {:error, :not_found} = Handoff.get_term(unique_name())
   end
 
-  test "put_module/get_module transfers compiled bytecode and then deletes the entry" do
-    assert :ok = Handoff.put_module(MigSVtree.SupTree)
-
-    assert {:ok, %{module: MigSVtree.SupTree, binary: binary, filename: _filename}} =
-             Handoff.get_module(MigSVtree.SupTree)
-
-    assert is_binary(binary)
-    assert_eventually({:error, :not_found}, fn -> Handoff.get_module(MigSVtree.SupTree) end)
-  end
-
-  test "put_module_and_term/get_module_and_term transfers bytecode and a term as a single entry, then deletes it" do
+  test "put_modules_and_term/get_modules_and_term transfers bytecode for multiple modules and a term as a single entry, then deletes it" do
     key = unique_name()
-    assert :ok = Handoff.put_module_and_term(key, MigSVtree.SupTree, %{topology: :example})
 
-    assert {:ok,
-            %{
-              module: MigSVtree.SupTree,
-              binary: binary,
-              filename: _filename,
-              term: %{topology: :example}
-            }} = Handoff.get_module_and_term(key)
+    assert :ok =
+             Handoff.put_modules_and_term(key, [MigSVtree.SupTree, MigSVtree.SmallSV], %{
+               topology: :example
+             })
 
-    assert is_binary(binary)
-    assert_eventually({:error, :not_found}, fn -> Handoff.get_module_and_term(key) end)
+    assert {:ok, %{modules: modules, term: %{topology: :example}}} =
+             Handoff.get_modules_and_term(key)
+
+    assert Enum.map(modules, & &1.module) |> Enum.sort() ==
+             Enum.sort([MigSVtree.SupTree, MigSVtree.SmallSV])
+
+    assert Enum.all?(modules, &is_binary(&1.binary))
+    assert_eventually({:error, :not_found}, fn -> Handoff.get_modules_and_term(key) end)
   end
 
-  test "put_module_and_term keyed separately does not clobber a concurrent transfer of the same module" do
+  test "put_modules_and_term defaults term to nil when only modules are needed" do
+    key = unique_name()
+    assert :ok = Handoff.put_modules_and_term(key, [MigSVtree.SupTree])
+
+    assert {:ok, %{modules: [%{module: MigSVtree.SupTree}], term: nil}} =
+             Handoff.get_modules_and_term(key)
+  end
+
+  test "put_modules_and_term keyed separately does not clobber a concurrent transfer of the same module" do
     key_a = unique_name()
     key_b = unique_name()
 
-    assert :ok = Handoff.put_module_and_term(key_a, MigSVtree.SupTree, :payload_a)
-    assert :ok = Handoff.put_module_and_term(key_b, MigSVtree.SupTree, :payload_b)
+    assert :ok = Handoff.put_modules_and_term(key_a, [MigSVtree.SupTree], :payload_a)
+    assert :ok = Handoff.put_modules_and_term(key_b, [MigSVtree.SupTree], :payload_b)
 
-    assert {:ok, %{term: :payload_a}} = Handoff.get_module_and_term(key_a)
-    assert {:ok, %{term: :payload_b}} = Handoff.get_module_and_term(key_b)
+    assert {:ok, %{term: :payload_a}} = Handoff.get_modules_and_term(key_a)
+    assert {:ok, %{term: :payload_b}} = Handoff.get_modules_and_term(key_b)
   end
 
-  test "get_module_and_term returns :not_found for a key that was never put" do
-    assert {:error, :not_found} = Handoff.get_module_and_term(unique_name())
+  test "get_modules_and_term returns :not_found for a key that was never put" do
+    assert {:error, :not_found} = Handoff.get_modules_and_term(unique_name())
   end
 
   test "await_term returns immediately when the value was already put" do
@@ -80,9 +80,12 @@ defmodule MigSVtree.HandoffTest do
     assert {:ok, :already_here} = Handoff.await_term(key, 1_000)
   end
 
-  test "await_module returns immediately when the module was already put" do
-    assert :ok = Handoff.put_module(MigSVtree.SupTree)
-    assert {:ok, %{module: MigSVtree.SupTree}} = Handoff.await_module(MigSVtree.SupTree, 1_000)
+  test "await_modules_and_term returns immediately when the value was already put" do
+    key = unique_name()
+    assert :ok = Handoff.put_modules_and_term(key, [MigSVtree.SupTree], :topology)
+
+    assert {:ok, %{modules: [%{module: MigSVtree.SupTree}], term: :topology}} =
+             Handoff.await_modules_and_term(key, 1_000)
   end
 
   test "await_term is pushed the value via subscribe once another process puts it later" do
@@ -105,8 +108,32 @@ defmodule MigSVtree.HandoffTest do
     refute Process.alive?(task_pid)
   end
 
+  test "await_modules_and_term supports :infinity and is pushed the value once another process puts it later" do
+    test_pid = self()
+    key = unique_name()
+
+    {:ok, task_pid} =
+      Task.start(fn ->
+        send(test_pid, {:await_result, Handoff.await_modules_and_term(key, :infinity)})
+      end)
+
+    Process.sleep(50)
+
+    assert :ok = Handoff.put_modules_and_term(key, [MigSVtree.SupTree], :pushed_topology)
+
+    assert_receive {:await_result,
+                    {:ok, %{modules: [%{module: MigSVtree.SupTree}], term: :pushed_topology}}},
+                   2_000
+
+    refute Process.alive?(task_pid)
+  end
+
   test "await_term times out with {:error, :timeout} when nothing is ever put" do
     assert {:error, :timeout} = Handoff.await_term(unique_name(), 200)
+  end
+
+  test "await_modules_and_term times out with {:error, :timeout} when nothing is ever put" do
+    assert {:error, :timeout} = Handoff.await_modules_and_term(unique_name(), 200)
   end
 
   test "await_term does not block the shared Handoff GenServer while a wait is pending" do

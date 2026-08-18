@@ -161,12 +161,12 @@ defmodule MigSVtree.MigtreeScenariosTest do
     end
   end
 
-  test "test15: a SupTree topology and a GenServer module can be round-tripped through Handoff.put_module_and_term/get_module_and_term, then used to rebuild a working tree, for every static/dynamic combination of root and mid" do
+  test "test15: SupTree.put_handoff/2 and await_handoff/2 hand off a whole tree's topology and referenced modules as one atomic operation, then rebuild it, for every static/dynamic combination of root and mid" do
     for root_kind <- [:supervisor, :dynsupervisor], mid_kind <- [:supervisor, :dynsupervisor] do
       root_name = unique_name()
       mid_name = unique_name()
       leaf_name = unique_name()
-      topology_key = unique_name()
+      handoff_key = unique_name()
 
       topology =
         {root_kind, root_name,
@@ -182,24 +182,15 @@ defmodule MigSVtree.MigtreeScenariosTest do
             ]}
          ]}
 
-      # put_module/1 + put_term/2 を別々に呼ぶと、module 名だけをキーにする
-      # put_module の性質上、同じモジュールを同時に扱う別サイクルと衝突し得る。
-      # put_module_and_term/3 なら1回の put/get で束ねられ、呼び出し側が
-      # 指定する key で一意になるので衝突しない。
-      assert :ok = Handoff.put_module_and_term(topology_key, HandoffCounter, topology)
+      # :afo 役: 送る側は topology を渡すだけで良い。そこで参照されている
+      # モジュール (ここでは HandoffCounter) は SupTree.put_handoff/2 が
+      # 自動的に集めて一緒に送る。
+      assert :ok = SupTree.put_handoff(handoff_key, topology)
 
-      assert {:ok,
-              %{
-                module: HandoffCounter,
-                binary: binary,
-                filename: filename,
-                term: received_topology
-              }} =
-               Handoff.get_module_and_term(topology_key)
-
-      :code.purge(HandoffCounter)
-      :code.load_binary(HandoffCounter, filename, binary)
-
+      # :bar 役: 受け取る側はモジュールのロードも SupTree.await_handoff/2 が
+      # 内部でやってくれるので、返ってきた topology をそのまま
+      # SupTree.start_link/1 に渡すだけで良い。
+      assert {:ok, received_topology} = SupTree.await_handoff(handoff_key, 1_000)
       assert received_topology == topology
 
       {:ok, root_pid} = SupTree.start_link(received_topology)

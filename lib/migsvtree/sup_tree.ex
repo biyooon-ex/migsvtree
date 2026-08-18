@@ -54,6 +54,67 @@ defmodule MigSVtree.SupTree do
   end
 
   def build_spec({:worker, child_spec}) when is_map(child_spec), do: child_spec
+
+  @doc """
+  ある BEAM VM (例: `:afo`) で動いている SV tree を丸ごと停止し、別の BEAM VM
+  (例: `:bar`) に引き継ぎたいときに、送る側で呼ぶ。
+
+  `topology` を辿って `:worker` ノードが参照しているモジュールを自動的に
+  収集し、`MigSVtree.Handoff.put_modules_and_term/3` で `topology` と一緒に
+  1回の put にまとめて送る (呼び出し側でモジュールを手動で列挙する必要はない)。
+
+  各ワーカー自身の状態は、この関数の対象外。木を `Supervisor.stop/1` で
+  グレースフルに停止すれば、各ワーカーが自分の `terminate/2` で
+  `MigSVtree.Handoff.put_state/2` する (既存の仕組みがそのまま機能する)。
+
+  典型的な使い方:
+
+      :ok = MigSVtree.SupTree.put_handoff(:afo, current_topology)
+      Supervisor.stop(:afo)
+  """
+  @spec put_handoff(term(), node_spec()) :: :ok | {:error, term()}
+  def put_handoff(key, topology) do
+    modules = topology |> collect_modules() |> Enum.uniq()
+    MigSVtree.Handoff.put_modules_and_term(key, modules, topology)
+  end
+
+  @doc """
+  put_handoff/2 で送られたツリーを受け取る側で呼ぶ。
+
+  まだ put されていなければ、`MigSVtree.Handoff.await_modules_and_term/2` に
+  よって push で起こされるまで待つ (busy waiting しない)。デフォルトの
+  `timeout` は `:infinity` — 受け取り側は起動直後から無期限に待ち受ける、
+  という使い方を想定している。
+
+  成功したら、含まれる各モジュールを `:code.purge/1` → `:code.load_binary/3`
+  でこの BEAM にロードしたうえで `{:ok, topology}` を返す。ツリーの起動自体
+  (`MigSVtree.SupTree.start_link/1`) は呼び出し側が行うこと。
+
+  典型的な使い方:
+
+      {:ok, topology} = MigSVtree.SupTree.await_handoff(:afo, :infinity)
+      {:ok, _pid} = MigSVtree.SupTree.start_link(topology)
+  """
+  @spec await_handoff(term(), timeout()) :: {:ok, node_spec()} | {:error, :timeout | term()}
+  def await_handoff(key, timeout \\ :infinity) do
+    case MigSVtree.Handoff.await_modules_and_term(key, timeout) do
+      {:ok, %{modules: modules, term: topology}} ->
+        Enum.each(modules, fn %{module: module, filename: filename, binary: binary} ->
+          :code.purge(module)
+          :code.load_binary(module, filename, binary)
+        end)
+
+        {:ok, topology}
+
+      {:error, reason} ->
+        {:error, reason}
+    end
+  end
+
+  defp collect_modules({:worker, %{start: {module, _fun, _args}}}), do: [module]
+
+  defp collect_modules({kind, _name, children}) when kind in [:supervisor, :dynsupervisor],
+    do: Enum.flat_map(children, &collect_modules/1)
 end
 
 defmodule MigSVtree.SupTree.Static do
