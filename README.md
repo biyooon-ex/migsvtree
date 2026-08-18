@@ -33,9 +33,11 @@ mix compile
 `MigSVtree.SupTree` / `MigSVtree.SmallSV` / `MigSVtree.SmallDSV` は Zenoh 不要で、
 通常の `mix test` で実行される。
 
-`MigSVtree.Handoff` に関するテストは実際に Zenoh ルーターへ接続するため
-`:zenoh` タグが付いており、デフォルトでは除外される。実行するには、まず
-付属の `zenohd_storage.json5` でルーターを起動しておく必要がある。
+`MigSVtree.Handoff` を使うテスト（`handoff_test.exs`、および migtree の
+`test12`〜`test15` を移植した `migtree_scenarios_test.exs`）は実際に Zenoh
+ルーターへ接続するため `:zenoh` タグが付いており、デフォルトでは除外される。
+実行するには、まず付属の `zenohd_storage.json5` でルーターを起動しておく
+必要がある。
 
 ```sh
 zenohd -c zenohd_storage.json5

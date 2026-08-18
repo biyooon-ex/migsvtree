@@ -95,6 +95,62 @@ migtree から汎用性の高いモジュールを独立ライブラリ migsvtre
 - `mix test`（`:zenoh` タグ除外、デフォルト）: 13 件パス。複数シードで実行し安定（レース修正後は再現失敗なし）。
 - ローカルで `zenohd -c zenohd_storage.json5` を実際に起動し `mix test --include zenoh`: **18 件全てパス**（`MigSVtree.Handoff` の put/get 系も含む）。
 
+## 2026-08-18: migtree の test0〜test15 を ExUnit シナリオテストに移植
+
+migsvtree のコードを git push した後、Phase 5 で挙げていた「`test0`〜`test15` の
+うち決定的に検証可能な部分を migsvtree 自身の ExUnit テストとして書き直す」を
+実施した。ユーザーからは、移植に適さないものは無理に対応させず新しい方のテスト
+だけでもよいが、その場合でも `test??` の番号は維持する（詰めて再採番しない）よう
+指示があった。
+
+`migtree/lib/migtree.ex` の `test0`〜`test15` を全文読み、以下のように分類した:
+
+- **移植しなかったもの (`test0`〜`test11`)**: `test0`/`test1` はアサーションが
+  無いか、`Handoff.put_state/get_state` の基本契約そのもの（`handoff_test.exs`
+  で既に直接検証済み）。`test2`〜`test9` は `SmallSV`/`SmallDSV` の
+  `start_child`/`stop_child`/`terminate_child`（`small_sv_test.exs`/
+  `small_dsv_test.exs` で検証済み）に加えて、クラッシュ時の Supervisor 自動
+  再起動や兄弟プロセスの独立性など OTP 標準の Supervisor 挙動そのものを検証
+  しているだけで、かつ `SmallGS`/`SmallGS1a`/`SmallGS1b`/`SmallGS2a`/
+  `SmallGS2b` というドメイン固有フィクスチャに強く依存している。`test10`/
+  `test11` は2プロセス間のドメイン固有な呼び出しパターンが主眼で、木構造
+  そのものの検証は `sup_tree_test.exs` と重複する。
+- **移植したもの (`test12`〜`test15`)**: `SupTree` と `Handoff` を組み合わせて
+  migsvtree 固有のロジックを検証しているもの。`test12`（静的/動的混在の
+  SupTree + `SupTree.build_spec/1` による実行時の動的子追加）、`test13`
+  （SupTree 全体を `Supervisor.stop/1` で畳んでも Handoff 状態引き継ぎが
+  機能する）、`test14`（入れ子ツリーの静的/動的4通り全てで構築→畳む→再構築
+  しても状態引き継ぎが機能する）、`test15`（`Handoff.put_module/get_module`
+  によるコード転送と `put_term/get_term` によるトポロジー転送を経て木を
+  再構築する、Handoff 機能を最も包括的に使うシナリオ）。
+
+### 実施内容
+
+- `test/support/handoff_counter.ex` に `MigSVtree.Test.HandoffCounter` を追加。
+  `SmallGS` 相当（`terminate/2` で `Handoff.put_state`、初期値省略時は
+  `Handoff.get_state` から復元）だが、ドメイン固有の自動カウントアップ
+  タイマーは持たず `bump/1` で明示的に状態を進められるようにし、決定的に
+  テストできるようにした。
+- `test/migsvtree/migtree_scenarios_test.exs` に `test12`〜`test15` 相当の
+  4テストを追加（`@moduletag :zenoh`）。`test14`/`test15` は元コードでは
+  `_ss`/`_sd`/`_ds`/`_dd` の4関数に分かれていたが、`for` ループで静的/動的の
+  全4通りを1テスト内で回す形に統合した。無限ループだった原型は、各
+  組み合わせにつき「構築→状態変更→`Supervisor.stop`（グレースフル）→
+  再構築→状態復元確認」の1サイクルの決定的な検証に変換した。
+  `test15` では、イテレーションごとに `Supervisor.stop/1` で確実に子
+  プロセスを終了させてから次のイテレーションの `:code.purge/1` に進むように
+  している（元コード同様、purge 時に古いコードを実行中のプロセスが残って
+  いると強制終了されてしまうため）。
+- README のテスト説明文を、`migtree_scenarios_test.exs` も `:zenoh` タグの
+  対象であることが分かるよう更新。
+
+### 検証結果
+
+- `mix test`（デフォルト、`:zenoh` 除外）: 既存13件パス、影響なし。
+- ローカルで `zenohd` を起動し `mix test --include zenoh`: 新規4件を含め
+  **22件全てパス**、複数シードで安定。
+- `mix compile --warnings-as-errors`: 警告ゼロ。
+
 ## 未着手: Phase 4（migtree 側の書き換え）
 
 - `migtree/mix.exs` に `{:migsvtree, path: "../migsvtree"}` を追加し、`zenohex`/`zenohackput` の直接依存を削除。
