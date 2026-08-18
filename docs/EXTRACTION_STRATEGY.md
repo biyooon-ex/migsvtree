@@ -1,0 +1,110 @@
+# migsvtree 切り出し戦略
+
+## 概要
+
+migtree から汎用性の高いモジュールを独立ライブラリ migsvtree として切り出す取り組みの記録。時系列で追記していく。
+
+## 2026-08-18: 戦略立案
+
+### Context
+
+`~/git/migtree` は Zenoh + Handoff + 宣言的 Supervisor ツリーを組み合わせた個人実験プロジェクトで、`lib/migtree/` 配下に汎用性の高いモジュール（`SupTree`, `SmallSV`/`SmallDSV`, `Handoff`）とドメイン固有のデモコード（`SmallGS*`, `MigTree.test0`〜`test15`）が混在している。これらの汎用モジュールを独立したライブラリ `~/git/migsvtree` として切り出し、再利用可能な形に整理する。
+
+制約:
+- **依存方向は一方向**: migsvtree は migtree に依存しない。migtree が migsvtree に依存する。
+- **起点は Handoff**: 最初に移植するのは Handoff モジュール。
+
+### 決定事項（ユーザーとの Q&A）
+
+- **Handoff の設計**: Zenoh 実装を Behaviour で抽象化せず、そのまま（Zenoh 直結のまま）移植する。将来必要になれば抽象化は後から追加可能、という判断。
+- **Elixir モジュール名は `MigSVtree`**: OTP アプリケーション名（hex パッケージ名、ディレクトリ名）は慣例通り小文字スネークケースの `migsvtree` のままとし、Elixir モジュール名だけを `MigSVtree`（`Migsvtree` ではなく）にする。例: `MigSVtree.Handoff`, `MigSVtree.SupTree`, `MigSVtree.Application`。`mix new --sup` が生成した `lib/migsvtree.ex` の `defmodule Migsvtree do` は `defmodule MigSVtree do` にリネームする（ファイル名・ディレクトリ名はそのまま）。
+- **テスト方針**: migtree は ExUnit をほとんど使っていない（`test0`〜`test15` は `iex` から手動実行するデモスクリプト）が、migsvtree は広く読まれる可能性のある独立ライブラリとして、ExUnit を積極的に使い自己完結したテストスイートを持つ。migtree 側の `test0`〜`test15` は「MigSVtree を使うように組み替えた結合検証ハーネス」という副次的な位置づけにする（第一級のテストは migsvtree 自身の ExUnit）。
+
+### 現状調査の要約
+
+**migtree 側 (`~/git/migtree`)**
+- `lib/migtree/suptree.ex` (`SupTree`/`SupTree.Static`/`SupTree.Dynamic`): 完全に汎用。Zenoh/Handoff 非依存の宣言的 Supervisor ツリー構築。最も低摩擦な抽出候補。
+- `lib/migtree/smallsv.ex`, `smalldsv.ex` (`SmallSV`/`SmallDSV`): Supervisor/DynamicSupervisor の薄い汎用ラッパー。SupTree と機能重複あり。
+- `lib/migtree/handoff.ex` (`Handoff`): `put_state/get_state`, `put_module/get_module`, `put_term/get_term` という汎用的な API 形状だが、実装は `Zenohex`/`ZenohAckPut` に直結。
+- `lib/migtree/zenohconfig.ex` (`ZenohConfig`): Zenoh ルーターのエンドポイント等、環境依存設定。
+- `lib/migtree/smallgs*.ex`: カウンター GenServer のデモ実装群。ドメイン固有で再利用対象外。
+- `lib/migtree.ex` (`test0`〜`test15`): `iex -S mix` から手動実行する前提のシナリオスクリプト（README にも明記）。ExUnit テストではない。`test14`/`test15` が `Handoff.put_module/get_module/put_term/get_term` を使用、`test10` 以降が `SupTree` を使用。
+- `test/migtree_test.exs`: `mix new` のデフォルトのまま。存在しない `MigTree.hello/0` を参照しており現在壊れている（今回のスコープ外の既知issueとして扱う）。
+- `mix.exs`: `elixir "~> 1.20"`、deps は `zenohex ~> 0.9.0` と git 依存 `zenohackput`。
+
+**migsvtree 側 (`~/git/migsvtree`)**
+- `mix new --sup` で生成された初期状態のみ（`Migsvtree`, `Migsvtree.Application` ともにボイラープレート、リネーム対象）。deps は空。
+
+### この時点で立てた計画（Phase 1〜5）
+
+> この計画は策定時点のもの。実際の実装内容・変更点は次の「2026-08-18: 実装」セクションを参照。
+
+**Phase 1: migsvtree の下地整備**
+- `lib/migsvtree.ex` の `defmodule Migsvtree` を `defmodule MigSVtree` にリネーム。`lib/migsvtree/application.ex` も `MigSVtree.Application` にリネーム。
+- `mix.exs` に `zenohex`, `zenohackput` を追加。
+- 移植するモジュール群の名前空間は `MigSVtree.*` に統一する。
+- `MigSVtree.Application` が `MigSVtree.Handoff` を子として起動するよう更新し、利用側（migtree）で個別に Handoff を起動する必要をなくす。*（→ 実装時にこの方針は変更された。後述）*
+- 本戦略ドキュメント自体を `~/git/migsvtree/docs/EXTRACTION_STRATEGY.md` として保存する。
+
+**Phase 2: Handoff の移植（最優先）**
+- `migtree/lib/migtree/handoff.ex` と `zenohconfig.ex` を `MigSVtree.Handoff` / `MigSVtree.ZenohConfig` としてほぼそのまま移植。
+- 公開 API は変更しない。
+- `zenohd_storage.json5` も migsvtree 側に複製する。
+
+**Phase 3: SupTree / SmallSV / SmallDSV の移植**
+- `MigSVtree.SupTree`, `MigSVtree.SmallSV`, `MigSVtree.SmallDSV` として移植。
+- `SmallSV`/`SmallDSV` は `SupTree` と機能重複があるため、移植時に統合または削除の要否を再評価する。
+
+**Phase 4: migtree 側の依存差し替え**
+- `migtree/mix.exs` に `{:migsvtree, path: "../migsvtree"}` を追加、`zenohex`/`zenohackput` の直接依存を削除。
+- `migtree/lib/migtree/application.ex` から Handoff 起動処理を削除。
+- `migtree/lib/migtree.ex` の `test0`〜`test15` を `MigSVtree.*` 呼び出しに置換。
+- 動作確認後、migtree 側の重複コードを削除。
+
+**Phase 5: テスト戦略（ExUnit を第一級に）**
+- `migsvtree/test/` に ExUnit テストを積極整備。純粋ロジックは即座に自動化。
+- Zenoh 接続が必要なものは `@tag :zenoh` でタグ付けし、`mix test --exclude zenoh` でスキップ可能にする。
+- migtree 側の `test0`〜`test15` は非決定的な結合・シナリオ検証ハーネスとして維持。
+
+## 2026-08-18: 実装（Phase 1〜3、Phase 5 の一部）
+
+### 実施内容
+- `MigSVtree`, `MigSVtree.Application`, `MigSVtree.Handoff`, `MigSVtree.ZenohConfig`, `MigSVtree.SupTree`(+`.Static`/`.Dynamic`), `MigSVtree.SmallSV`, `MigSVtree.SmallDSV` を移植。
+- `mix.exs` に `zenohex`/`zenohackput` 依存、`elixirc_paths`（`test/support` をテスト時のみコンパイル対象に追加）を追加。
+- `zenohd_storage.json5` を移植（キー式を `Elixir.Handoff/**` から `Elixir.MigSVtree.Handoff/**` に更新）。
+- README を、migsvtree 単体のセットアップ・テスト実行手順を含む内容に書き直し。
+- ExUnit テストを新規整備: `test/migsvtree/sup_tree_test.exs`, `small_sv_test.exs`, `small_dsv_test.exs`, `handoff_test.exs` + `test/support/counter.ex`（Handoff 等に依存しない、テスト専用の最小 GenServer フィクスチャ）。Handoff 関連のテストは `@moduletag :zenoh` を付け、デフォルトの `mix test` では除外されるようにした。
+
+### 計画からの変更点
+
+当初計画（Phase 1）では「`MigSVtree.Application` が `MigSVtree.Handoff` を自動起動する」としていた。しかし実装時に、`MigSVtree.Handoff` は `init/1` で Zenoh セッションを開くため、これを Application 起動時に自動実行すると、**migsvtree に依存するだけの全アプリ・全 `mix test` 実行が強制的に Zenoh 接続を試みる**ことになり、汎用ライブラリとしては望ましくないと判断した。
+
+そのため **`MigSVtree.Application` の children は空のままとし**、`MigSVtree.Handoff` を使いたい側（migtree など）が自身の Supervisor tree に明示的に追加する方式に変更した。
+
+### 実装中に見つかった問題と対応
+
+1. **ExUnit `on_exit` のプロセス停止レース**
+   テスト後片付けで `if Process.alive?(pid), do: Supervisor.stop(pid)` という同期的な停止処理を使っていたところ、`Process.alive?/1` チェックの直後に対象プロセスが自然終了しているケースがあり、`Supervisor.stop/1`（内部的に `GenServer.stop/3`）が `:noproc` で失敗する非決定的なテスト失敗が発生した。`Process.exit(pid, :kill)`（非同期・対象が既に死んでいても安全）に統一して解消。複数シードで再実行し再現しないことを確認した。
+
+2. **`MigSVtree.Handoff` の削除の結果整合性**
+   `get_term/1` と `get_module/1` は読み取り成功後に Zenoh 側のエントリを削除するが（元の migtree 実装のコメントにもある通り、この削除は「ベストエフォート」）、削除が Zenoh 内で即座に反映されるとは限らないため、直後に同じキーを再度 `get` すると稀にまだ値が返ってしまうことがあった。ライブラリ側の実装（挙動）は変更せず、テスト側に短時間ポーリングで結果を待つ `assert_eventually/3` ヘルパーを追加して対応した。
+
+### 検証結果
+
+- `mix compile --warnings-as-errors`: 警告ゼロでコンパイル成功。
+- `mix test`（`:zenoh` タグ除外、デフォルト）: 13 件パス。複数シードで実行し安定（レース修正後は再現失敗なし）。
+- ローカルで `zenohd -c zenohd_storage.json5` を実際に起動し `mix test --include zenoh`: **18 件全てパス**（`MigSVtree.Handoff` の put/get 系も含む）。
+
+## 未着手: Phase 4（migtree 側の書き換え）
+
+- `migtree/mix.exs` に `{:migsvtree, path: "../migsvtree"}` を追加し、`zenohex`/`zenohackput` の直接依存を削除。
+- `migtree/lib/migtree/application.ex` から Handoff 起動処理を削除し、代わりに（migsvtree 側が自動起動しない方針になったため）`MigSVtree.Handoff` を明示的に children へ追加する。
+- `migtree/lib/migtree.ex` の `test0`〜`test15` 内の呼び出しを `Handoff.*` → `MigSVtree.Handoff.*`、`SupTree.*` → `MigSVtree.SupTree.*` 等に置換。
+- 動作確認後、`migtree/lib/migtree/{handoff,zenohconfig,suptree,smallsv,smalldsv}.ex` を削除し重複コードを排除。`SmallGS*` 系は migtree 固有のデモなのでそのまま残す。
+- `migtree/test/migtree_test.exs` の壊れた `hello/0` 参照は本タスクとは別issueとして扱い、今回は着手しない。
+
+## 検証方法
+
+- 各変更後、`cd ~/git/migsvtree && mix compile` / `mix test`（および `mix test --include zenoh`、要 `zenohd`）で確認 — **済**（2026-08-18 時点で全件パス）。
+- Phase 4 実施後は、`cd ~/git/migtree && iex -S mix` から `MigTree.test15()` 等を実行し、`MigSVtree.Handoff` 経由のコード転送（`put_module`/`get_module`）、`MigSVtree.SupTree` 経由のツリー再構築が従来通り動作することを確認する — **未実施**。
+- 最終的に `mix deps.tree`（migtree 側）で migtree → migsvtree の一方向依存になっていること（migsvtree が migtree を参照していないこと）を確認する — **未実施**。

@@ -1,0 +1,34 @@
+// は Eclipse Zenoh の GitHub Releases から取得できる配布物に同梱されています。
+// https://github.com/eclipse-zenoh/zenoh/releases
+// zenohd と同じディレクトリにプラグインの共有ライブラリを置いておけば、
+// 下記の `plugins.storage_manager` 設定を見て自動でロードされます。
+{
+  mode: "router",
+
+  // クライアント側からは client モードで tcp/127.0.0.1:7447 に接続する想定。
+  listen: {
+    endpoints: ["tcp/0.0.0.0:7447"],
+  },
+
+  plugins: {
+    storage_manager: {
+      volumes: {
+        // インメモリ volume。プロセス再起動なしで動いている限り値を保持する。
+        // ディスク永続化が必要な場合は volume backend を rocksdb 等に変更する。
+        memory: {},
+      },
+      storages: {
+        // MigSVtree.Handoff が put するもの (状態: "Elixir.MigSVtree.Handoff/state/<name>"、
+        // モジュール: "Elixir.MigSVtree.Handoff/module/<module>"、
+        // 任意の値: "Elixir.MigSVtree.Handoff/term/<key>") をまとめて1つの storage で
+        // memory volume に紐付ける。"Elixir.MigSVtree.Handoff" は
+        // lib/migsvtree/handoff.ex の `#{__MODULE__}` が展開した文字列
+        // (to_string(MigSVtree.Handoff) == "Elixir.MigSVtree.Handoff") と一致させている。
+        handoff: {
+          key_expr: "Elixir.MigSVtree.Handoff/**",
+          volume: "memory",
+        },
+      },
+    },
+  },
+}
