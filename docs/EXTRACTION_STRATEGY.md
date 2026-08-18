@@ -242,6 +242,87 @@ def await_module(module, timeout_ms \\ 5_000)
   全件パス、複数シードで安定。
 - `mix compile --warnings-as-errors`: 警告ゼロ。
 
+## 2026-08-19: 懸念3（push 型 API）の実装、および関数命名の zenohex 整合
+
+前日に設計だけ固めて次回以降に持ち越していた懸念3（pull より push が良いのでは
+という指摘）を実装した。
+
+### 設計変更点: 待受けを呼び出し元ではなく Handoff 自身で行う
+
+前日の設計メモでは「待受け (`receive`) は呼び出し元プロセス自身で行う」として
+いたが、ユーザーから「Handoff 内で subscriber を用意しておき、push されたら
+`handle_info` が起動するように書けないか」という提案があった。検討の結果、
+こちらの方が優れた設計だと判断し採用した:
+
+- `handle_call({:await, ...}, from, state)` で即時 `get` を試み、無ければ
+  `Zenohex.Session.declare_subscriber(state.session, key_expr, self())` で
+  **Handoff 自身の pid** を宛先に subscriber を declare し、`from` を
+  `state.waiters` に保存したうえで `{:noreply, state}` を返す（＝即座には
+  reply しない）。
+- 対象キーに put が来ると `%Zenohex.Sample{kind: :put}` が Handoff 自身の
+  `handle_info/2` に届く。該当する待ち人を `state.waiters` から探し、改めて
+  `get_and_delete` して `GenServer.reply/2` で返す。
+- 待っている間、`handle_call` は `{:noreply, ...}` を返した時点で終わっている
+  ため、Handoff の GenServer 自体は他の呼び出し元からの put/get を通常どおり
+  処理し続けられる（ブロックされるのは `GenServer.call` をしている呼び出し元
+  だけ）。これにより前日の設計メモで挙げていた「Handoff をブロックしない」
+  という要件を、呼び出し元に subscriber 管理を持たせずに満たせた。
+- タイムアウトは `Process.send_after(self(), {:await_timeout, ref}, timeout_ms)`
+  で自前管理し、`handle_info({:await_timeout, ref}, state)` で待ちが残って
+  いれば `{:error, :timeout}` を reply して subscriber を undeclare する。
+- 呼び出し元プロセスが待っている間に落ちた場合に subscriber や state が
+  残り続けないよう、`Process.monitor(pid)` も併用し `:DOWN` で後始末する。
+
+### 関数命名を zenohex の語彙に合わせて調整
+
+ユーザーから「put/get は zenohex に準拠しているが、新しい待受け関数や
+`fetch_and_delete` の名前も zenohex に寄せた方が良いのでは、`sub` の方が
+`fetch` より分かりやすくないか」という指摘があった。検討の結果:
+
+- **`fetch_and_delete/2` → `get_and_delete/2` にリネーム**。中身は
+  `Zenohex.Session.get/4` + `delete/2` であり `declare_subscriber` は
+  一切使っていないため、zenohex の語彙に忠実にするなら `get` 系であるべきで
+  `sub_and_delete` は実態と合わない、と判断した。
+- **新しい待受け関数は `sub_*` ではなく `await_term`/`await_module` のまま**
+  にした。zenohex の `declare_subscriber` は「undeclare するまで何度でも
+  イベントを受け取り続ける非同期の継続購読」だが、こちらが提供するのは
+  「1回だけ値が来るのをブロックして待ち、来たら（またはタイムアウトしたら）
+  購読を畳んで1つの結果を返す」という別の契約であり、subscribe とは異なる
+  合成的な振る舞いのため、zenohex の語彙をそのまま流用すると誤解を招くと
+  判断した。put/get/delete のように zenohex に対応する概念があるものは
+  zenohex 語彙に寄せ、対応する概念が無い合成的な振る舞いは migsvtree 独自の
+  語彙（`await`、`Task.await/2` に近い契約）を使う、という使い分けにした。
+
+### 実施内容
+
+- `lib/migsvtree/handoff.ex`:
+  - `state` を素の `session_id` から `%{session: session_id, waiters: %{}}`
+    に変更（既存の `handle_call` は全て `state.session` を参照するよう更新）。
+  - `fetch_and_delete/2` を `get_and_delete/2` にリネーム。
+  - `await_term/2`, `await_module/2` を新規追加。
+  - `handle_info/2` に `%Zenohex.Sample{kind: :put, ...}` 用、
+    `%Zenohex.Sample{}`（delete 等の読み捨て）用、`{:await_timeout, ref}` 用、
+    `{:DOWN, monitor_ref, ...}` 用の4節を追加。
+  - `resolve_waiter/3`, `cleanup_waiter/1`, `find_waiter_by_key/2`,
+    `find_waiter_by_monitor/2`, `await_key_expr/2`, `unwrap_await/2` を
+    private helper として追加。
+- `test/migsvtree/handoff_test.exs` に `await_term`/`await_module` のテストを
+  追加: 即時取得できるケース、push で起こされて取得できるケース（意図的に
+  `Process.sleep/1` で put を遅らせ、subscribe 経路が実際に使われることを
+  確認）、タイムアウトするケース、そして「待受け中も Handoff 自身は
+  ブロックされず他の呼び出しを処理できる」ことを実測（`:timer.tc/1`）で
+  確認するテスト。
+
+既存の `put_module`/`get_module`/`put_term`/`get_term`/`put_module_and_term`/
+`get_module_and_term` の公開 API・挙動は変更していない（非破壊的な追加）。
+
+### 検証結果
+
+- `mix test`（デフォルト、`:zenoh` 除外）: 既存テストに影響なし。
+- ローカルで `zenohd` を起動し `mix test --include zenoh`: 新規テストを含め
+  全件パス、複数シードで安定。
+- `mix compile --warnings-as-errors`: 警告ゼロ。
+
 ## 未着手: Phase 4（migtree 側の書き換え）
 
 - `migtree/mix.exs` に `{:migsvtree, path: "../migsvtree"}` を追加し、`zenohex`/`zenohackput` の直接依存を削除。
