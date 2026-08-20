@@ -13,7 +13,25 @@ defmodule MigSVtree.HandoffTest do
   test "put_state/get_state round-trips a value keyed by name" do
     name = unique_name()
     assert :ok = Handoff.put_state(name, {:some, "state", 42})
+
+    # put直後に間を置かずgetしても、get_state内蔵のリトライ
+    # (get_state_with_retry/4, handoff.ex参照)がzenohex側の一時的な
+    # channelエラーを吸収するので、ここでは待機なしで直接アサートできる。
     assert Handoff.get_state(name, :default) == {:some, "state", 42}
+  end
+
+  test "get_state retries transparently across many rapid put-then-immediate-get cycles" do
+    # put_state は素の Zenohex.Session.put/4 (fire-and-forget、確認なし) を
+    # 使う (ZenohAckPut 依存を除去、A-0 参照)。putの直後に間を置かず
+    # 連続でgetすると、zenohex側の既知の問題(bug_reports/
+    # zenohex_session_get_channel_race.exs参照)によりget自体が数%の確率で
+    # エラーを返すことがあるが、get_state はそれを内部でリトライして吸収する
+    # ため、呼び出し側からは一切見えないはず。
+    for i <- 1..100 do
+      name = unique_name()
+      assert :ok = Handoff.put_state(name, i)
+      assert Handoff.get_state(name, :not_found) == i
+    end
   end
 
   test "get_state returns the default when nothing was ever put for that name" do

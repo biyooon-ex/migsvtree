@@ -6,12 +6,30 @@ defmodule MigSVtree.Handoff do
   @bundle_key_prefix "#{__MODULE__}/bundle"
   @get_timeout_ms 3_000
   @await_timeout_ms 5_000
+  @get_state_retry_max 3
+  @get_state_retry_interval_ms 5
 
   def start_link(_opts \\ []), do: GenServer.start_link(__MODULE__, nil, name: __MODULE__)
 
   @doc """
   `name` (終了したプロセスの登録名) と `state` をセットにして Zenoh に put する。
-  ZenohAckPut.put を使うので、put した値が read-after-write で確認できてから返る。
+
+  素の `Zenohex.Session.put/4` (fire-and-forget、read-after-write の確認なし)
+  を使う。`get_state/2` を呼ぶ側は通常、SV tree 再構築の一連の流れ
+  (`MigSVtree.SupTree.migrate_out/3` の `Supervisor.stop` 完了 →
+  `put_handoff/2` → 相手側の `await_handoff/2` → `start_link/1`) を経てから
+  `get_state/2` に辿り着くため、put からある程度の時間差が自然に生まれる。
+  それでも理論上 get が put の反映前に走る可能性はゼロではないが、これは
+  Zenoh 自体が put/get 間の一貫性確認手段を持たないという既知の限界
+  (`ZenohAckPut` の moduledoc が参照する
+  https://github.com/eclipse-zenoh/zenoh/issues/2511 参照)に起因するもので、
+  アプリケーション側では解決しきれない。以前は `ZenohAckPut.put/5` (read-
+  after-write を確認するまでリトライするラッパー) を使っていたが、確認が
+  既定 `confirm_timeout_ms` (3000ms) 以内に取れないと `{:error,
+  :not_confirmed}` を返し、それをハードマッチしていたため、ネットワーク遅延時に
+  この `Handoff` プロセス自体がクラッシュしうるという問題があった。素の
+  `Zenohex.Session.put/4` はローカル送信キューに渡した時点で `:ok` を返す
+  fire-and-forget なので、この失敗モードが構造的に無くなる。
   """
   @spec put_state(atom(), term()) :: :ok
   def put_state(name, state), do: GenServer.call(__MODULE__, {:put_state, name, state})
@@ -21,9 +39,20 @@ defmodule MigSVtree.Handoff do
   該当する値が無い場合 (その名前のプロセスがまだ一度も終了していない等) は
   `default_state` を返す。
 
-  一度も put されたことのない key への get は `{:ok, []}` ではなく
-  `{:error, reason}` になることがある (Zenoh/zenohex 側の挙動) が、
-  その場合も「値が無い」のと同様に `default_state` を返す。
+  `Zenohex.Session.get/4` は、直前に成功した `put` に対応する値であっても、
+  ごく短時間のうちに連続で呼ぶと `{:error, "...channel is empty and
+  closed"}` を返すことがある(zenohexのRust NIF実装側の既知の問題。
+  再現手順は `bug_reports/zenohex_session_get_channel_race.exs` を参照)。
+  これは「一度も put されていない」のと区別がつかないため、素朴に実装すると
+  実際にはstateが存在するのに `default_state` を返してしまうことがある。
+
+  この関数は、getが `{:error, _}` を返した場合に限り、短い間隔を空けて
+  最大数回まで自動的に再試行する(成功して「該当なし」と分かった場合は
+  再試行しない — 「一度もputされていないキー」への正当な問い合わせを
+  毎回遅延させないため)。再試行は `handle_call/3` の中で同期的に行うため、
+  再試行している間はこの `Handoff` プロセス自体がブロックされる。再試行の
+  合計時間は数ミリ秒〜数十ミリ秒程度に収まるよう短く抑えてあるため、
+  他の呼び出し元への影響は実用上無視できる想定。
   """
   @spec get_state(atom(), default_state :: term()) :: term()
   def get_state(name, default_state),
@@ -163,29 +192,13 @@ defmodule MigSVtree.Handoff do
   @impl true
   def handle_call({:put_state, name, state_value}, _from, state) do
     payload = :erlang.term_to_binary(%{name: name, state: state_value})
-    :ok = ZenohAckPut.put(state.session, state_key_expr(name), payload)
+    :ok = Zenohex.Session.put(state.session, state_key_expr(name), payload)
     {:reply, :ok, state}
   end
 
   @impl true
   def handle_call({:get_state, name, default_state}, _from, state) do
-    result =
-      case Zenohex.Session.get(state.session, state_key_expr(name), @get_timeout_ms,
-             consolidation: :latest
-           ) do
-        {:ok, replies} ->
-          case Enum.find(replies, &match?(%Zenohex.Sample{}, &1)) do
-            %Zenohex.Sample{payload: payload} ->
-              %{name: ^name, state: found_state} = :erlang.binary_to_term(payload)
-              found_state
-
-            nil ->
-              default_state
-          end
-
-        {:error, _reason} ->
-          default_state
-      end
+    result = get_state_with_retry(state.session, name, default_state, @get_state_retry_max)
 
     {:reply, result, state}
   end
@@ -357,6 +370,36 @@ defmodule MigSVtree.Handoff do
 
       :error ->
         {:error, :not_loaded}
+    end
+  end
+
+  # Zenohex.Session.get/4 は、直前に成功した put に対応する値であっても、
+  # 短時間に連続で呼ぶと {:error, "...channel is empty and closed"} を返す
+  # ことがある(zenohex側の既知の問題。bug_reports/
+  # zenohex_session_get_channel_race.exs に最小再現あり)。get自体がエラーを
+  # 返した場合に限り、短い間隔を空けて再試行する。get が成功して「該当なし」
+  # と分かった場合(replies が空)は、正当な「一度も put されていない」
+  # ケースと区別できないため再試行しない。
+  defp get_state_with_retry(session, name, default_state, retries_left) do
+    case Zenohex.Session.get(session, state_key_expr(name), @get_timeout_ms,
+           consolidation: :latest
+         ) do
+      {:ok, replies} ->
+        case Enum.find(replies, &match?(%Zenohex.Sample{}, &1)) do
+          %Zenohex.Sample{payload: payload} ->
+            %{name: ^name, state: found_state} = :erlang.binary_to_term(payload)
+            found_state
+
+          nil ->
+            default_state
+        end
+
+      {:error, _reason} when retries_left > 0 ->
+        Process.sleep(@get_state_retry_interval_ms)
+        get_state_with_retry(session, name, default_state, retries_left - 1)
+
+      {:error, _reason} ->
+        default_state
     end
   end
 

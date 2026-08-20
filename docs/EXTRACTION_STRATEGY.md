@@ -427,3 +427,80 @@ put した直後に自分で get する」という書き方をしていた。�
 - 各変更後、`cd ~/git/migsvtree && mix compile` / `mix test`（および `mix test --include zenoh`、要 `zenohd`）で確認 — **済**（2026-08-18 時点で全件パス）。
 - Phase 4 実施後は、`cd ~/git/migtree && iex -S mix` から `MigTree.test15()` 等を実行し、`MigSVtree.Handoff` 経由のコード転送（`put_module`/`get_module`）、`MigSVtree.SupTree` 経由のツリー再構築が従来通り動作することを確認する — **未実施**。
 - 最終的に `mix deps.tree`（migtree 側）で migtree → migsvtree の一方向依存になっていること（migsvtree が migtree を参照していないこと）を確認する — **未実施**。
+
+## 2026-08-20: `phototaxis2` を実例にした `Migratable`/`migrate_out`/`resume` の追加
+
+### Context
+
+`~/git/phototaxis2`(LED・ブザー・照度センサのデモに、BEAM間でSVツリーを丸ごと
+移行する機能を持たせるプロジェクト)を実装するにあたり、migsvtreeを
+dogfoodingしながら拡張する方針になった(計画全文は
+[`docs/MIGRATABLE_PLAN.md`](MIGRATABLE_PLAN.md))。ユーザーの要望は、
+「SV/DSVをよく理解したプログラマが、BEAM間移行を想定せず素直に組んだSV
+ツリー」に、プログラマがほぼ手を入れずに移行機能を足せるようにすること。
+
+### 決定事項
+
+- **`MigSVtree.Migratable`(新規)**: `use MigSVtree.Migratable, name: name`
+  を追加するだけで、GenServerが`init/1`/`terminate/2`/`trap_exit`を手書き
+  せずに`SupTree`によるBEAM間移行の対象になるmacro。両方とも`defoverridable`
+  で上書き可能。既知の制約として、`name`はコンパイル時に1つだけ確定するため、
+  同一モジュールの複数インスタンスを同時に動かす用途には対応しない(そちらは
+  従来通り`HandoffCounter`パターンを使う) — 検証されるまで汎用化を急がない
+  という本ドキュメントの一貫した方針に従い、今回は対応を見送った。
+- **`SupTree.migrate_out/3` / `resume/2`(新規)**: `put_handoff`/`await_handoff`
+  (transportのみ)に、`Supervisor.stop`/`start_link`まで含めた複合関数を追加。
+  `migrate_out/3`は`Supervisor.stop`→`put_handoff`の順序を内部で保証する
+  (逆順だと受け側がstateなしで起動しうるため)。
+- **`Handoff.put_state/2`から`ZenohAckPut`依存を除去**: 従来は
+  `ZenohAckPut.put/5`(read-after-write確認つきput)を使っていたが、確認が
+  既定タイムアウト以内に取れないと`{:error, :not_confirmed}`を返し、それを
+  ハードマッチしていたため、ネットワーク遅延時に`Handoff`プロセス自体が
+  クラッシュしうる問題があった。素の`Zenohex.Session.put/4`(fire-and-forget)
+  に変更し、この失敗モードを構造的に解消した。
+  - 検討したが不採用にした代替案: state を `put_modules_and_term` に
+    topology/codeと一緒に束ねてローカル中継する案。`Supervisor.stop`の外側に
+    いる`migrate_out`が各workerの`terminate/2`で確定したstateをどう回収するか
+    という新たな複雑さ(ローカル中継の置き場、`SupTree`によるtopologyからの
+    worker名逆算など)が必要になることが分かり、個別put/get + 自然な時間差に
+    頼る(下記)方がシンプルで理念に忠実と判断した。
+
+### 実装中に見つかった問題と対応
+
+1. **`Zenohex.Session.get/4`のNIF実装内に、リプライを1件も受け取る前に
+   クエリの返信チャンネルが切断され `{:error, "...channel is empty and
+   closed"}` を返すことがある、という既知の問題を発見**。
+   `ZenohAckPut`が結果的に果たしていた「put/get呼び出しの発行間隔を自然に
+   空ける」という副作用がなくなったことで、この問題を踏みやすくなったと
+   考えられる。`native/zenohex_nif/src/session.rs:371`のソースを確認し、
+   原因箇所を特定した。最小再現手順を
+   [`bug_reports/zenohex_session_get_channel_race.exs`](../bug_reports/zenohex_session_get_channel_race.exs)
+   としてリポジトリに残した(zenohexへのissue/PR用の資料)。
+   - 対応: `Handoff.get_state/2`に、getが`{:error, _}`を返した場合に限り
+     短い間隔(5ms)を空けて最大3回まで自動リトライする仕組み
+     (`get_state_with_retry/4`)を実装した。get自体が成功して「該当なし」と
+     分かった場合(一度もputされていない正当なケース)は再試行しない。
+2. **長時間動かし続けた`zenohd`のストレージ蓄積による不安定化**。
+   `put_state`は上書きするだけで古いエントリを削除しないため、同じ`zenohd`
+   プロセスを再起動せずに何百回もテストを実行し続けると、in-memory storage
+   上のエントリが際限なく増え続ける。この状態で `get_state` のリトライを
+   実装した直後に検証したところ、無関係な別キーへの`get`が別のキーの値を
+   返す・タイムアウトするなど、明らかに深刻な不安定化が再現した。`zenohd`を
+   再起動(in-memory volumeなのでストレージがクリアされる)して同じテストを
+   再実行したところ即座に安定した(50シード×複数バッチで全件パス)ため、
+   これは`Handoff`/`Migratable`側のバグではなく、長時間稼働かつ削除されない
+   putが蓄積し続けるテスト環境固有の運用上の問題と切り分けた。README.md の
+   トラブルシューティング節に記録した。
+
+### 検証結果
+
+- `mix compile --warnings-as-errors`: 警告ゼロ。
+- `mix test`(デフォルト、`:zenoh`除外): 既存テストに影響なし。
+- `zenohd`を再起動した直後の状態から、`mix test --include zenoh --seed <N>`
+  を80シード以上連続実行し全件パス(それ以前の、`zenohd`を再起動せず
+  何時間も動かし続けた状態での実行では、上記2.の理由により再現性のある
+  失敗が見られた)。
+- `bug_reports/zenohex_session_get_channel_race.exs`を専用の`zenohd`
+  (`bug_reports/zenoh_storage.json5`、ポート7448)に対して実行し、
+  put直後に間を置かないgetで約3〜7%がエラーになること、5msの間隔を
+  空けると0%になることを確認した。

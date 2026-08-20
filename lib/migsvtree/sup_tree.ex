@@ -111,6 +111,44 @@ defmodule MigSVtree.SupTree do
     end
   end
 
+  @doc """
+  実行中のSVツリーを丸ごと停止し、`key` を使って別BEAMに引き継ぐ。
+
+  `Supervisor.stop/1` を先に呼び、各workerの `terminate/2` が確実に走って
+  `MigSVtree.Handoff.put_state/2` されたことを保証してから `put_handoff/2` する
+  (逆順だと `put_handoff/2` の後に停止が完了するまでの間に、受け側が
+  stateなしで起動してしまいうる)。
+
+  `sv_name` はsupervisorの子孫プロセス自身から呼ぶとデッドロックする
+  (supervisorが自分の子の終了を待つ一方、子は自分の呼び出しの返事を待つため)。
+  必ずtreeの外側にいるプロセスから呼ぶこと。
+
+  典型的な使い方:
+
+      MigSVtree.SupTree.migrate_out(:afo, :afo, current_topology)
+  """
+  @spec migrate_out(sv_name :: atom(), key :: term(), topology :: node_spec()) ::
+          :ok | {:error, term()}
+  def migrate_out(sv_name, key, topology) do
+    :ok = Supervisor.stop(sv_name)
+    put_handoff(key, topology)
+  end
+
+  @doc """
+  `await_handoff/2` で届いたツリーをそのまま起動する。
+
+  典型的な使い方:
+
+      {:ok, _pid} = MigSVtree.SupTree.resume(:afo, :infinity)
+  """
+  @spec resume(key :: term(), timeout()) :: Supervisor.on_start() | {:error, term()}
+  def resume(key, timeout \\ :infinity) do
+    case await_handoff(key, timeout) do
+      {:ok, topology} -> start_link(topology)
+      error -> error
+    end
+  end
+
   defp collect_modules({:worker, %{start: {module, _fun, _args}}}), do: [module]
 
   defp collect_modules({kind, _name, children}) when kind in [:supervisor, :dynsupervisor],

@@ -12,8 +12,9 @@ GenServer の状態やコンパイル済みモジュールを [Zenoh](https://ze
 | モジュール | 役割 |
 | --- | --- |
 | `MigSVtree.Handoff` | プロセス名や任意のキーに紐づけて、状態・コンパイル済みモジュール群・任意の値を Zenoh に put / get / await するユーティリティ。 |
+| `MigSVtree.Migratable` | `use MigSVtree.Migratable, name: name` を追加するだけで、GenServer を `MigSVtree.SupTree` によるBEAM間移行の対象にする macro。`init/1`/`terminate/2`/`trap_exit` を手書きする必要がなくなる(詳細は後述)。 |
 | `MigSVtree.ZenohConfig` | ルーターへ client モードで接続するための Zenoh 設定 (`zenohd_storage.json5` で起動したルーター宛)。 |
-| `MigSVtree.SupTree` | `{:supervisor, name, children}` / `{:dynsupervisor, name, children}` / `{:worker, child_spec}` というタグ付きタプルの木構造から、静的/動的な Supervisor tree を宣言的に構築する。`put_handoff/2` / `await_handoff/2` で SV tree を丸ごと別 BEAM VM に引き継げる。 |
+| `MigSVtree.SupTree` | `{:supervisor, name, children}` / `{:dynsupervisor, name, children}` / `{:worker, child_spec}` というタグ付きタプルの木構造から、静的/動的な Supervisor tree を宣言的に構築する。`put_handoff/2` / `await_handoff/2` (transportのみ)、および `Supervisor.stop`/`start_link`まで含めた複合関数 `migrate_out/3` / `resume/2` で SV tree を丸ごと別 BEAM VM に引き継げる。 |
 | `MigSVtree.SmallSV` | `Supervisor` の薄いラッパー。`start_child/2`, `terminate_child/2`, `stop_child/3` を提供する。 |
 | `MigSVtree.SmallDSV` | `DynamicSupervisor` 版の `MigSVtree.SmallSV`。 |
 
@@ -28,6 +29,37 @@ tree に `MigSVtree.Handoff` を子として明示的に追加すること。
 `:afo`/`:bar` は同一 LAN でもインターネット越しでもよく、どちらも同じ
 `zenohd` (または連携する zenoh router) に接続できることだけが前提。
 
+各workerは `use MigSVtree.Migratable, name: name` を追加するだけで移行可能に
+なる(`init/1`/`terminate/2`/`trap_exit` を手書きする必要はない):
+
+```elixir
+defmodule MyWorker do
+  use MigSVtree.Migratable, name: :my_worker
+
+  def start_link(default \\ 0), do: GenServer.start_link(__MODULE__, default, name: :my_worker)
+  # 以降、handle_call/handle_cast/handle_info など通常のGenServerロジックだけ書けばよい
+end
+```
+
+移行の停止・再起動は `MigSVtree.SupTree.migrate_out/3` / `resume/2` という
+複合関数1つずつで完結する:
+
+```elixir
+# :afo (送る側、tree外のプロセスから呼ぶこと — supervisorの子孫から呼ぶと
+# デッドロックする)
+:ok = MigSVtree.SupTree.migrate_out(:afo, :afo, current_topology)
+```
+
+```elixir
+# :bar (受け取る側、起動直後から busy waiting せずに待ち受ける)
+{:ok, _pid} = MigSVtree.SupTree.resume(:afo, :infinity)
+```
+
+`migrate_out/3` は内部で `Supervisor.stop/1` → `put_handoff/2` の順序を保証し、
+`resume/2` は `await_handoff/2` → `start_link/1` を1回でやってくれる。より
+低レベルな `put_handoff/2` / `await_handoff/2` (topology/moduleのtransportのみ)
+を個別に組み合わせて使うこともできる:
+
 ```elixir
 # :afo (送る側、SV tree を停止する直前)
 :ok = MigSVtree.SupTree.put_handoff(:afo, current_topology)
@@ -35,7 +67,7 @@ Supervisor.stop(:afo)
 ```
 
 ```elixir
-# :bar (受け取る側、起動直後から busy waiting せずに待ち受ける)
+# :bar (受け取る側)
 {:ok, topology} = MigSVtree.SupTree.await_handoff(:afo, :infinity)
 {:ok, _pid} = MigSVtree.SupTree.start_link(topology)
 ```
@@ -49,10 +81,18 @@ Supervisor.stop(:afo)
 各ワーカー自身の状態は対象外で、木を `Supervisor.stop/1` でグレースフルに
 停止すれば各ワーカーが自分の `terminate/2` で `MigSVtree.Handoff.put_state/2`
 し、`:bar` 側で `SupTree.start_link/1` すれば各ワーカーの `init/1` が自分で
-`get_state` する、という既存の仕組みがそのまま機能する。
+`get_state` する、という既存の仕組みがそのまま機能する(`use
+MigSVtree.Migratable` を使えばこの2行すら書かなくてよい)。
 
 DynamicSupervisor ノードで実行中に動的追加された子は `topology` (静的な
 定義)には含まれないため、引き継ぎ後の木には反映されない。
+
+`Migratable` は `name` を `use` 時にコンパイル時固定するため、同じモジュールの
+複数インスタンスを同時に動かす用途(例: DynamicSupervisor配下で同一worker
+モジュールをN個立てる)には対応していない。そのようなケースは、`name` を
+`start_link` の実行時引数として渡し `Handoff.get_state`/`put_state` を直接
+呼ぶ従来通りの書き方(`test/support/handoff_counter.ex`の
+`MigSVtree.Test.HandoffCounter`を参照)を使うこと。
 
 ## セットアップ
 
@@ -105,6 +145,25 @@ lsof -nP -iTCP:7447 -sTCP:LISTEN
 なり得る。`MigSVtree.ZenohConfig` はクライアント側を常に `tcp/127.0.0.1:7447`
 に固定接続しているため、実際に使われるのは `zenohd_storage.json5` で起動した
 方のみで、もう一方は無害な迷子プロセスになるが、気づいたら `kill` しておくこと。
+
+### `zenohd` を長時間動かし続けたテストが不安定になる場合
+
+`Handoff.put_state/2` は上書きするだけで古いエントリを削除しないため、同じ
+`zenohd` プロセスを再起動せずに何百回・何千回もテストを実行し続けると、
+in-memory storage 上のエントリが際限なく増え続ける。この状態が長く続くと、
+本来無関係なはずの別キーへの `get` が別のキーの値を返す・タイムアウトする、
+といった不安定な挙動が起きることを開発中に確認している。テストが原因不明に
+flaky になったら、まず `zenohd` を再起動して蓄積したストレージをクリアしてみること
+(in-memory volume なので再起動すれば消える)。
+
+### `Zenohex.Session.get/4` がputの直後に稀にエラーを返す
+
+`put` の直後に間を置かず `get` すると、`zenohex` のRust NIF実装側の既知の
+問題(クエリの返信チャンネルが1件も受信する前に切断されることがある)により、
+数%の確率で `{:error, "...channel is empty and closed"}` が返ることがある。
+最小再現手順は [`bug_reports/zenohex_session_get_channel_race.exs`](bug_reports/zenohex_session_get_channel_race.exs)
+を参照。`Handoff.get_state/2` はこの種のエラーを内部で自動リトライして吸収
+するようになっている(`get_state_with_retry/4`、`lib/migsvtree/handoff.ex`)。
 
 ## Installation
 
