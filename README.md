@@ -94,6 +94,31 @@ DynamicSupervisor ノードで実行中に動的追加された子は `topology`
 呼ぶ従来通りの書き方(`test/support/handoff_counter.ex`の
 `MigSVtree.Test.HandoffCounter`を参照)を使うこと。
 
+### 自己ハンドオフに注意(重要)
+
+`:afo`/`:bar`双方が常時 `await_handoff`/`resume` で待ち受け続ける対称的な
+実装(migrate_out/resume を交互に呼び合う運用)にする場合、送信側自身が
+`put_handoff`/`migrate_out` した内容を、送信側自身が(起動時からずっと待ち
+受けていた自分の subscribe で)拾ってしまう「自己ループバック」に注意する
+こと。`Handoff`の`await_*`が使うsubscribeは`allowed_origin: :remote`を指定
+しており、**同一Zenohセッションからのputは無視する**ようになっている
+(phototaxis2を2台の実機BEAMで検証した際に見つかった不具合への対応)。
+
+これはsubscribe(push)経由の自己ループバックには効くが、**削除の結果整合性
+に起因する即時getフォールバック経由の再消費**までは防げない。`migrate_out`
+→ `resume` に成功した直後、間を置かず同じキーへ再度 `await_handoff` すると、
+まだ削除が反映されていない同じエントリを即時getで拾ってしまい、今組み立て
+たばかりのツリーを即座に止めてしまうことがある。呼び出し側で、成功直後
+すぐに次の待ち受けを開始せず、短い間隔(数百ms程度)を空けること。
+
+さらに、`resume/2`(または`await_handoff/2` → `start_link/1`)を**使い捨ての
+プロセス(`Task.start/1`など)から呼ぶ場合は要注意**: `Supervisor.start_link`
+は呼び出し元プロセスを新しいsupervisorにリンクする。そのプロセスが
+`start_link`成功後すぐに終了すると、supervisorは「親」の消滅を検知して
+連鎖的に終了してしまう(`:normal`理由で、通常のsupervision treeとしては
+正しい挙動)。`{:ok, pid} = SupTree.resume(...)` の直後に `Process.unlink(pid)`
+すること。
+
 ## セットアップ
 
 ```sh
@@ -123,6 +148,14 @@ mix test
 # Handoff のテストも含めて全て実行 (要 zenohd 起動)
 mix test --include zenoh
 ```
+
+`await_*`が`allowed_origin: :remote`を指定するようになったため(前述の
+「自己ハンドオフに注意」参照)、同一セッション(≒同一`MigSVtree.Handoff`)内で
+put側とawait側をTaskで分けて「別プロセスからのpush」をシミュレートする
+だけではsubscribeが発火しない。`test/support/remote_put.ex`の
+`MigSVtree.Test.RemotePut`が、独立したZenohセッションを開いて`Handoff`と
+同じワイヤーフォーマットでputする、本当に「別セッション」からのpushを
+テストするためのヘルパーを提供している。
 
 ## トラブルシューティング
 

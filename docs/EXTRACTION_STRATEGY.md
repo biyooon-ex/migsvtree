@@ -504,3 +504,104 @@ dogfoodingしながら拡張する方針になった(計画全文は
   (`bug_reports/zenoh_storage.json5`、ポート7448)に対して実行し、
   put直後に間を置かないgetで約3〜7%がエラーになること、5msの間隔を
   空けると0%になることを確認した。
+
+## 2026-08-21: 実機(2台のBEAM)でphototaxis2のBEAM間移行を検証、3件の不具合を発見・修正
+
+### Context
+
+phototaxis2側の実装を進め、実際に2つの`mix run`プロセス(別々のBEAM VM、
+同一の`zenohd`ルーターに接続)を使って`migrate_out`/`resume`によるSVツリー
+丸ごとの移行を検証した。単体ノード(Phase A)は問題なく動作したが、2ノード
+間の移行(Phase B)で、これまでの単一BEAM内シミュレーションのテストでは
+一度も表面化しなかった3件の不具合が見つかった。
+
+### 発見した不具合と対応
+
+**1. 送信側の自己ハンドオフ(自己ループバック)**
+
+送信側(`:afo`)が`migrate_out`した直後、送信側自身の(起動時からずっと
+`await_handoff`で待ち受けていた)subscribeが、自分がputしたデータを自分で
+拾ってしまい、送ったはずのツリーを送信元側で再構築してしまう。
+
+原因: Zenohの`declare_subscriber`は既定で、自セッションが同じkey_exprに
+putした内容も自分のsubscriberに配送する(ローカルループバック)。両ノードが
+常時(自分がツリーを保持している間も)`await_handoff`で待ち受け続ける対称的な
+設計のため、`migrate_out`でputした瞬間、送信元自身の待ち受けがそれを拾って
+しまっていた。
+
+対応: `Handoff`の`await_*`が使う`Zenohex.Session.declare_subscriber/4`に
+`allowed_origin: :remote`を追加し、同一セッションからのputを無視するように
+した(`lib/migsvtree/handoff.ex`)。
+
+副作用: 既存テストのうち、同一セッション内でput側とawait側をTaskで分けて
+「別プロセスからのpush」をシミュレートしていたもの(`handoff_test.exs`の
+subscribe/push系3件、`sup_tree_handoff_test.exs`の`migrate_out`/`resume`
+テスト)が、この変更で発火しなくなり失敗するようになった。これらは本当に
+別セッションからのputを必要とするため、独立したZenohセッションを開く新規
+テストヘルパー`test/support/remote_put.ex`(`MigSVtree.Test.RemotePut`、
+`Handoff`と同じワイヤーフォーマットでputする)を作り、該当テストをこれを
+使う形に書き換えた。`sup_tree_handoff_test.exs`の方は、同一セッションでは
+「受け取り側が先に待ち受けていて後からpushで起こされる」パターンを再現
+できなくなったため、「送信側の`migrate_out`が完了してから受信側が`resume`
+する」という順序(即時getフォールバックの経路なので`allowed_origin`の影響を
+受けない)に構成し直した。
+
+**2. 削除の結果整合性による、次の待ち受け開始直後の自己再消費**
+
+不具合1を修正した後も、受信側で「resumedログが出た直後、組み立てたばかりの
+ツリーが`:normal`理由で消える」という別の症状が残った。
+
+原因: `get_and_delete`の削除(`Zenohex.Session.delete/2`)は結果整合的
+(即座に反映されるとは限らない)。resumeに成功した直後、間を置かず次の
+`await_handoff`による待ち受けを開始すると、その即時getフォールバックが、
+まだ削除が反映されていない同じ(既に消費したはずの)エントリを拾ってしまい、
+今組み立てたばかりのツリーを`Supervisor.stop`してしまう。これは即時getの
+経路であり、`allowed_origin`(subscribe側のフィルタ)では防げない。
+
+対応: この不具合はphototaxis2アプリ側(`Watcher.Migrator`)で、resumeに
+成功してから次の待ち受け開始まで200ms待つことで回避した。migsvtree自体の
+APIは変更していないが、`resume/2`を繰り返し呼ぶ利用者は同様の考慮が必要。
+README.mdに注記した。
+
+なお200msという数値自体には厳密な根拠がない(前述の`zenohex_session_get_
+channel_race`調査でput/get連打時のchannelエラーが5msの間隔で解消することを
+確認したが、それは別現象への対処であり、今回のdelete結果整合性の反映時間
+そのものは計測していない)。「厳密な根拠はないが実機で複数回連続成功して
+いる安全側の値」として採用している。
+
+なお、delete(=データの有無)ではなくputに埋め込んだマーカー(単調増加する
+値)で新旧を判定する、という、より原理的にこの問題を解消できる設計案も
+検討した。この方式ならdeleteの結果整合性に依存せず、200msの決め打ち待機も
+不要にできる見込みだが、今回のセッションでは実装を見送り、将来の改善課題
+として記録するに留めた。
+
+**3. 使い捨てTaskからの`Supervisor.start_link`によるリンク経由の自滅**
+
+不具合1・2を修正してもなお再現した(`:normal`、生成から1〜2ms後に死亡)ため、
+`Watcher.start_link`/`Supervisor.start_link`の呼び出しチェーン全体に詳細な
+ログを仕込んで追跡した結果、真因はmigsvtree側ではなくアプリ側の呼び出し方に
+あると判明した。
+
+原因: `Supervisor.start_link/2,3`は呼び出し元プロセスを新しいsupervisorに
+リンクする。phototaxis2の`Watcher.Migrator`は`resume`相当の処理を
+`Task.start/1`(使い捨てプロセス)の中で呼んでいたため、`Watcher.start_link`
+成功直後にTaskの匿名関数が終了(正常終了)すると、新しく作られたsupervisorは
+リンクしていた「親」(Task)の消滅を検知し、連鎖的に自分も終了してしまう
+(`:normal`理由、通常のsupervision treeとしては正しい挙動)。単体ノード
+(Phase A)で問題が起きなかったのは、そちらは`Watcher.Migrator`自身の
+`init/1`という長寿命プロセスから直接呼んでおり、この問題を踏まなかったため。
+
+対応: phototaxis2側で、`{:ok, pid} = Watcher.start_link(topology)`の直後に
+`Process.unlink(pid)`を呼ぶよう修正した。migsvtreeのAPI自体は変更していない
+が、`resume/2`(または`await_handoff/2` → `start_link/1`)を使い捨てプロセス
+から呼ぶ利用者全般に関わる注意点のため、README.mdに明記した。
+
+### 検証結果
+
+- 上記3件すべて修正後、2台の`mix run`プロセス(別BEAM)間で、`migrate_out`→
+  `resume`によるSVツリー丸ごとの移行(topology + 2workerのstate)が、2回
+  連続で安定して成功することを確認した(LEDカウンタのcount・ブザーon/off
+  状態とも正しく引き継がれた)。
+- migsvtree自体の`mix test --include zenoh`は、`RemotePut`への書き換え後、
+  50シード以上連続で全件パス。
+- `mix compile --warnings-as-errors`: 警告ゼロ。

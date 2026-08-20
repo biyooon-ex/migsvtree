@@ -251,7 +251,19 @@ defmodule MigSVtree.Handoff do
         {:reply, {:ok, unwrap_await(kind, raw)}, state}
 
       {:error, :not_found} ->
-        {:ok, subscriber_id} = Zenohex.Session.declare_subscriber(state.session, key_expr, self())
+        # allowed_origin: :remote は必須。指定しないと Zenoh の既定動作により、
+        # このセッション自身が同じ key_expr に put した内容が自分自身の
+        # subscriber にも配送されてしまう(ローカルループバック)。これにより、
+        # 例えば「自分がSV treeをmigrate_out した直後、起動時からずっと
+        # 待ち受けていた自分自身のawait_handoffが、その自分のputを拾って
+        # 誤って自分のツリーを再構築してしまう」という自己ハンドオフのバグが
+        # 実機(phototaxis2、別々のBEAM 2台)での検証で見つかった。:remote を
+        # 指定し、他セッション(別BEAM、または少なくとも別のZenohセッション)
+        # からのputのみを受け取るようにする。
+        {:ok, subscriber_id} =
+          Zenohex.Session.declare_subscriber(state.session, key_expr, self(),
+            allowed_origin: :remote
+          )
         ref = make_ref()
         timer_ref = schedule_timeout(ref, timeout)
         monitor_ref = Process.monitor(pid)

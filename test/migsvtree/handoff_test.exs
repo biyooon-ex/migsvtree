@@ -4,6 +4,7 @@ defmodule MigSVtree.HandoffTest do
   @moduletag :zenoh
 
   alias MigSVtree.Handoff
+  alias MigSVtree.Test.RemotePut
 
   setup do
     start_supervised!(MigSVtree.Handoff)
@@ -106,7 +107,7 @@ defmodule MigSVtree.HandoffTest do
              Handoff.await_modules_and_term(key, 1_000)
   end
 
-  test "await_term is pushed the value via subscribe once another process puts it later" do
+  test "await_term is pushed the value via subscribe once a genuinely remote session puts it later" do
     test_pid = self()
     key = unique_name()
 
@@ -120,13 +121,16 @@ defmodule MigSVtree.HandoffTest do
     # (rather than the immediate-get fallback).
     Process.sleep(50)
 
-    assert :ok = Handoff.put_term(key, :pushed_value)
+    # RemotePut opens its own Zenoh session, distinct from the singleton
+    # Handoff's session, so the subscribe (allowed_origin: :remote) actually
+    # fires — a put from the same session as the subscriber would not.
+    assert :ok = RemotePut.term(key, :pushed_value)
     assert_receive {:await_result, {:ok, :pushed_value}}, 2_000
 
     refute Process.alive?(task_pid)
   end
 
-  test "await_modules_and_term supports :infinity and is pushed the value once another process puts it later" do
+  test "await_modules_and_term supports :infinity and is pushed the value once a genuinely remote session puts it later" do
     test_pid = self()
     key = unique_name()
 
@@ -137,7 +141,7 @@ defmodule MigSVtree.HandoffTest do
 
     Process.sleep(50)
 
-    assert :ok = Handoff.put_modules_and_term(key, [MigSVtree.SupTree], :pushed_topology)
+    assert :ok = RemotePut.modules_and_term(key, [MigSVtree.SupTree], :pushed_topology)
 
     assert_receive {:await_result,
                     {:ok, %{modules: [%{module: MigSVtree.SupTree}], term: :pushed_topology}}},
@@ -170,7 +174,7 @@ defmodule MigSVtree.HandoffTest do
     {elapsed_us, :ok} = :timer.tc(fn -> Handoff.put_state(unique_name(), :whatever) end)
     assert elapsed_us < 500_000
 
-    assert :ok = Handoff.put_term(waiting_key, :unblocked)
+    assert :ok = RemotePut.term(waiting_key, :unblocked)
     assert_receive {:await_result, {:ok, :unblocked}}, 2_000
     refute Process.alive?(task_pid)
   end

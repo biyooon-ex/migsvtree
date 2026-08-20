@@ -9,10 +9,16 @@ defmodule MigSVtree.SupTreeHandoffTest do
   のstate)を、別の BEAM VM `:bar` に引き継ぐ。`:bar` は起動直後から busy
   waiting せず Zenoh 経由の push を待ち受けている。
 
-  これらのテストは実際には同一 BEAM 内で送る側・受け取る側を独立した
-  プロセス(`Task`)としてシミュレートしているが、`Handoff`/`Zenoh` は
-  ネットワーク越しの通信なので、実際に別々の BEAM VM 間で動かす場合も
-  同じ呼び出し方になる。
+  これらのテストは実際には同一 BEAM 内で送る側・受け取る側をシミュレートして
+  いるが、`Handoff`/`Zenoh` はネットワーク越しの通信なので、実際に別々の
+  BEAM VM 間で動かす場合も同じ呼び出し方になる。ただし `Handoff` の subscribe
+  は `allowed_origin: :remote`(同一セッションからのpushを無視する)ため、
+  「:barが先に待ち受けていて後からpushで起こされる」という順序を**同一
+  セッション内では**再現できない。この順序の検証は
+  `handoff_test.exs`の`MigSVtree.Test.RemotePut`(独立したZenohセッションを
+  開く)を使ったテストで別途行っている。ここでは「先にafo側が完了してから
+  bar側がresumeする」という、同一セッションでも`allowed_origin`の影響を
+  受けない順序で検証する。
   """
 
   use ExUnit.Case, async: false
@@ -54,8 +60,7 @@ defmodule MigSVtree.SupTreeHandoffTest do
     assert {:error, :timeout} = SupTree.await_handoff(unique_name(), 200)
   end
 
-  test "migrate_out/3 and resume/2 hand off both topology and worker state in the same :afo -> :bar flow, with :bar waiting first" do
-    test_pid = self()
+  test "migrate_out/3 and resume/2 hand off both topology and worker state in the same :afo -> :bar flow" do
     key = unique_name()
     sv_name = unique_name()
     leaf_name = unique_name()
@@ -74,22 +79,15 @@ defmodule MigSVtree.SupTreeHandoffTest do
     HandoffCounter.bump(leaf_name)
     assert HandoffCounter.value(leaf_name) == 1
 
-    # :bar 役: 起動直後から無期限に待ち受ける (busy waiting しない)
-    {:ok, bar_task} =
-      Task.start(fn ->
-        send(test_pid, {:bar_result, SupTree.resume(key, :infinity)})
-      end)
-
-    # :bar が subscribe を登録する猶予を与える
-    Process.sleep(50)
-
     # :afo 役: SV tree を丸ごと停止して引き渡す (stop -> put_handoff の順序は
     # migrate_out/3 自身が保証する)
     assert :ok = SupTree.migrate_out(sv_name, key, topology)
 
-    assert_receive {:bar_result, {:ok, bar_pid}}, 2_000
-    assert is_pid(bar_pid)
-    refute Process.alive?(bar_task)
+    # :bar 役: migrate_out が完了した後で resume する(「:barが先に待ち受けて
+    # いて後からpushで起こされる」パターンは、`allowed_origin: :remote` の
+    # 都合上ここでは同一セッション内で再現できないため、
+    # `handoff_test.exs`の`RemotePut`を使ったテストで別途検証している)。
+    assert {:ok, bar_pid} = SupTree.resume(key, :infinity)
 
     # :bar 側で state (leaf_name の value) が引き継がれている
     assert HandoffCounter.value(leaf_name) == 1
