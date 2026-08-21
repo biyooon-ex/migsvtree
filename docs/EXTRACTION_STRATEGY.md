@@ -605,3 +605,74 @@ channel_race`調査でput/get連打時のchannelエラーが5msの間隔で解�
 - migsvtree自体の`mix test --include zenoh`は、`RemotePut`への書き換え後、
   50シード以上連続で全件パス。
 - `mix compile --warnings-as-errors`: 警告ゼロ。
+
+## 2026-08-21: BBB実機でLEDが点かない不具合の根本原因が`router_endpoint`のハードコードだった件
+
+### Context
+
+phototaxis2をNerves実機(BeagleBone Green)向けにビルドし
+(`MIX_TARGET=bbb mix firmware`)、単体ノード(migrationなし)で起動確認した
+ところ、LEDが一切点灯しなかった。ブザー・照度センサ含め`Watcher.sv`配下の
+機能が丸ごと動いていない疑いがあった。
+
+### 原因
+
+`MigSVtree.Handoff.init/1`(`lib/migsvtree/handoff.ex`)は
+
+```elixir
+{:ok, session} = Zenohex.Session.open(MigSVtree.ZenohConfig.client_config())
+```
+
+というハードマッチをしている。一方`MigSVtree.ZenohConfig.client_config/0`の
+接続先(`@router_endpoint`)はこの時点では`"tcp/127.0.0.1:7447"`に
+ハードコードされていた。これは「zenohdと同じマシン上で動くアプリ」を暗黙に
+前提にしており、これまでの開発・テストは常にzenohdと同じMac上で行っていた
+ため問題が顕在化していなかった。
+
+実機上には当然zenohdは無く(zenohdは開発機のMac上でのみ稼働)、
+`Zenohex.Session.open`が接続に失敗して`init/1`がクラッシュする。
+`MigSVtree.Handoff`は`Phototaxis2.Application`の`one_for_one`配下の
+`:permanent`再起動の静的子であるため、起動シーケンス中に繰り返しクラッシュ
+して供給元のSupervisorの再起動上限を超え、結果として`Phototaxis2.Supervisor`
+自体が起動失敗し、**既に起動済みだった`PCA9622Matrix8x8`(LEDドライバ)を
+含む全子プロセスが道連れで終了していた**。LED不点灯はmigration機構とは
+無関係な、単なる起動失敗の副作用だった。
+
+`MigSVtree.ZenohConfig`自身の元々のコード中コメント(「環境に応じて変更、
+または config.exs / 環境変数から差し込む想定」)は、まさにこの種の差し込み
+口の必要性を予期していたが、実装されていなかった。
+
+### 対応
+
+`client_config/0`を、`Application.get_env(:migsvtree, :router_endpoint,
+@default_router_endpoint)`から接続先を読むように変更した
+(`lib/migsvtree/zenoh_config.ex`、既定値`"tcp/127.0.0.1:7447"`は不変)。
+利用側アプリ(phototaxis2)は`config/target.exs`で
+`config :migsvtree, router_endpoint: "tcp/<zenohdのIP>:7447"`のように
+差し込む。
+
+この修正自体は1関数・数行の変更で済んだが、実機からzenohdへの**実際の
+到達経路**を特定するまでには複数回の試行錯誤を要した(詳細はphototaxis2側の
+`docs/DESIGN.md`を参照): 開発機のLAN側IPを直接指定した最初の試みは
+`eth0`が物理リンクアップするもののDHCPリースを取得できず失敗し、実際に
+到達できていたのはNerves標準のUSBガジェット(`usb0`)経由だった。最終的には
+開発機・両実機とも固定IPの構成に切り替えて運用することにした。
+
+### 検証結果
+
+- `mix compile --warnings-as-errors` / `mix test`(`:zenoh`除外): 影響なし
+  (既定値を変えていないため)。
+- phototaxis2側で実機の接続先を正しいIPに設定した後、`MigSVtree.Handoff`・
+  `PCA9622Matrix8x8`とも安定して起動し続けることをSSH経由のプロセス生存
+  確認・RingLoggerで確認した。
+
+### 未解決の課題(将来の検討事項として記録)
+
+`MigSVtree.Handoff`が`Phototaxis2.Application`の無条件の静的子であり、
+`init/1`がZenoh接続をハードマッチしている構造自体は今回変更していない。
+そのため**「migrationを一切使わない単体起動」であっても、zenohdに接続
+できなければアプリ全体が起動できない**という制約は残っている
+(LED・ブザー・照度センサ自体はmigration機構と本来無関係なはずなのに、
+巻き添えで起動できなくなる)。将来的には`Handoff.init/1`が接続失敗を
+寛容に扱う(非致命的にする)か、ドライバ群の起動が`Handoff`の生死に
+依存しない構造にするか、といった対応が考えられるが、今回は見送った。
