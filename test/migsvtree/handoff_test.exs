@@ -39,6 +39,20 @@ defmodule MigSVtree.HandoffTest do
     assert Handoff.get_state(unique_name(), :the_default) == :the_default
   end
 
+  test "put_states seeds multiple names in one call" do
+    name_a = unique_name()
+    name_b = unique_name()
+
+    assert :ok = Handoff.put_states(%{name_a => :state_a, name_b => :state_b})
+
+    assert Handoff.get_state(name_a, :not_found) == :state_a
+    assert Handoff.get_state(name_b, :not_found) == :state_b
+  end
+
+  test "put_states with an empty map does nothing and still returns :ok" do
+    assert :ok = Handoff.put_states(%{})
+  end
+
   test "put_term/get_term round-trips a value and then deletes the entry" do
     key = unique_name()
     assert :ok = Handoff.put_term(key, %{hello: "world"})

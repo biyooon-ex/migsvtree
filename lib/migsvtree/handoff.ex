@@ -35,6 +35,21 @@ defmodule MigSVtree.Handoff do
   def put_state(name, state), do: GenServer.call(__MODULE__, {:put_state, name, state})
 
   @doc """
+  複数のキーへ初期状態をまとめて put する。`states` の各要素に対して
+  `put_state/2` を呼ぶだけの薄いラッパー。
+
+  migrationによる再開ではなく、あるワーカー(または複数のワーカーからなる
+  ツリー)を明示的にリセットして起動したい場合に使う。`MigSVtree.SupTree.
+  start_link/2` の `reset:` オプションはこの関数を利用している。
+
+      MigSVtree.Handoff.put_states(%{afo: {0}, bar: {0}, foo: {0}})
+  """
+  @spec put_states(%{optional(atom()) => term()}) :: :ok
+  def put_states(states) when is_map(states) do
+    Enum.each(states, fn {name, state} -> put_state(name, state) end)
+  end
+
+  @doc """
   `name` をキーにして Zenoh から状態を取得する。
   該当する値が無い場合 (その名前のプロセスがまだ一度も終了していない等) は
   `default_state` を返す。

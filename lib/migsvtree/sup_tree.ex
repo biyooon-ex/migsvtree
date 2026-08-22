@@ -35,6 +35,28 @@ defmodule MigSVtree.SupTree do
   def start_link({:dynsupervisor, name, children}) when is_list(children),
     do: MigSVtree.SupTree.Dynamic.start_link(name, children)
 
+  @doc """
+  `start_link/1` に加えて、木を組み立てる前に `MigSVtree.Handoff` へ初期状態を
+  seedしたい場合のためのバリエーション。`opts` に `reset: %{name =>
+  initial_state}` を渡すと、`MigSVtree.Handoff.put_states/1` でそれぞれの
+  初期値をZenoh側に書き込んでから `start_link/1` を呼ぶ。
+
+  migrationによる再開(`resume/2`)と違い、「今回の起動は明示的にリセットする」
+  ことを1回の呼び出しで表せる。実行のたびにリセットするかどうかを切り替えたい
+  場合の典型的な使い方:
+
+      reset = if mode == :a, do: %{afo: {0}, bar: {0}}, else: %{}
+      MigSVtree.SupTree.start_link(topology, reset: reset)
+  """
+  @spec start_link(node_spec(), keyword()) :: Supervisor.on_start()
+  def start_link(topology, opts) do
+    opts
+    |> Keyword.get(:reset, %{})
+    |> MigSVtree.Handoff.put_states()
+
+    start_link(topology)
+  end
+
   @doc false
   @spec build_spec(node_spec()) :: :supervisor.child_spec()
   def build_spec({:supervisor, name, children}) when is_list(children) do
