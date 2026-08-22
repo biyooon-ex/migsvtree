@@ -171,6 +171,89 @@ defmodule MigSVtree.SupTree do
     end
   end
 
+  @doc """
+  実行中のSV tree(`start_link/1`で組み立てたもの)を、そのルートのpidまたは
+  登録名から辿って`node_spec()`を自動的に組み立て直す。
+
+  静的な`:supervisor`ノード配下のworkerは、OTP標準の
+  `:supervisor.get_childspec/2`(OTP 22+)で元の`child_spec`(`id`・`start:
+  {module, fun, args}`・`restart`など)をそのまま復元できるため、ほぼ
+  完全に自動化できる。ネストした`:supervisor`/`:dynsupervisor`ノードも
+  再帰的に辿る。
+
+  `:dynsupervisor`ノードは`{:dynsupervisor, name, []}`(子は常に空)として
+  復元する。`DynamicSupervisor.which_children/2`は動的に追加された子の`id`を
+  常に`:undefined`で返す仕様上、個々の子のchild_specは元々追跡されておらず
+  自動復元できない — これは`put_handoff/2`/`migrate_out/3`が元々持っている
+  制約(動的に追加された子はtopologyに含まれず引き継がれない)と同じ前提で
+  あり、`derive_topology/1`が新たに追加する制約ではない。DSVへ子を追加する
+  ロジックは、起動後にアプリ側が改めて行うことを想定している。
+
+  `MigSVtree.SupTree.start_link/1`で組み立てた木以外(手で`Supervisor.start_link/2`
+  などを直接呼んで作った木)に対しては、静的/動的supervisorの判定方法
+  (`$initial_call`が`MigSVtree.SupTree.Static`/`Dynamic`であることを見る)が
+  成立しないため、正しく動作しない。
+
+  典型的な使い方:
+
+      topology = MigSVtree.SupTree.derive_topology(:afo)
+      :ok = MigSVtree.SupTree.migrate_out(:afo, :afo, topology)
+  """
+  @spec derive_topology(atom() | pid()) :: node_spec()
+  def derive_topology(sup) do
+    pid =
+      GenServer.whereis(sup) ||
+        raise ArgumentError, "no such process: #{inspect(sup)}"
+
+    name = registered_name!(pid)
+
+    if dynamic_supervisor?(pid) do
+      {:dynsupervisor, name, []}
+    else
+      children =
+        pid
+        |> Supervisor.which_children()
+        |> Enum.map(&derive_child(pid, &1))
+
+      {:supervisor, name, children}
+    end
+  end
+
+  defp derive_child(parent_pid, {id, child_pid, :worker, _modules}) when is_pid(child_pid) do
+    {:ok, child_spec} = :supervisor.get_childspec(parent_pid, id)
+    {:worker, Map.take(child_spec, [:id, :start, :restart, :shutdown, :type, :modules])}
+  end
+
+  defp derive_child(_parent_pid, {_id, child_pid, :supervisor, _modules})
+       when is_pid(child_pid) do
+    derive_topology(child_pid)
+  end
+
+  defp registered_name!(pid) do
+    case Process.info(pid, :registered_name) do
+      {:registered_name, name} when is_atom(name) ->
+        name
+
+      _ ->
+        raise ArgumentError,
+              "process #{inspect(pid)} has no registered name; MigSVtree.SupTree-built " <>
+                "nodes must be registered"
+    end
+  end
+
+  # $initial_call を見て MigSVtree.SupTree.Dynamic かどうかを判定する。この
+  # 判定は、実際に相手にメッセージを送ってしまう他の方法(:sys.get_status/1の
+  # module tagはSupervisor/DynamicSupervisorどちらも:gen_serverで区別できない。
+  # :supervisor.get_childspec/2 を DynamicSupervisor 相手に呼ぶと、
+  # DynamicSupervisor.handle_call/3 が :get_childspec を処理できず
+  # FunctionClauseError で相手のプロセスをクラッシュさせてしまう)を避けて、
+  # 副作用なく安全に判定するため。
+  defp dynamic_supervisor?(pid) do
+    with {:dictionary, dict} <- Process.info(pid, :dictionary) do
+      match?({:supervisor, MigSVtree.SupTree.Dynamic, _arity}, dict[:"$initial_call"])
+    end
+  end
+
   defp collect_modules({:worker, %{start: {module, _fun, _args}}}), do: [module]
 
   defp collect_modules({kind, _name, children}) when kind in [:supervisor, :dynsupervisor],

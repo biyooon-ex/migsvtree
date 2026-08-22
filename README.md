@@ -87,6 +87,27 @@ MigSVtree.Migratable` を使えばこの2行すら書かなくてよい)。
 DynamicSupervisor ノードで実行中に動的追加された子は `topology` (静的な
 定義)には含まれないため、引き継ぎ後の木には反映されない。
 
+### `topology` を手書きせず、実行中の木から自動的に組み立てる
+
+`current_topology` を毎回手で書き下ろす代わりに、`MigSVtree.SupTree.derive_topology/1`
+にルートのpidまたは登録名を渡すと、実行中のSV treeを辿って `node_spec()` を
+自動的に組み立てられる:
+
+```elixir
+topology = MigSVtree.SupTree.derive_topology(:afo)
+:ok = MigSVtree.SupTree.migrate_out(:afo, :afo, topology)
+```
+
+静的な `:supervisor` ノード配下のworkerは、OTP標準の `:supervisor.get_childspec/2`
+(OTP 22+)で元の `child_spec` (`id`・`start: {module, fun, args}`・`restart` など)
+をそのまま復元できるため、ほぼ完全に自動化できる。ただし `:dynsupervisor` ノードは
+`{:dynsupervisor, name, []}` (子は常に空)として復元される — 上で述べた通り、
+動的に追加された子はそもそも `topology` の対象外という既存の制約をそのまま
+踏襲しているだけで、`derive_topology/1` が新たに追加する制約ではない。
+
+`MigSVtree.SupTree.start_link/1` で組み立てた木以外(手で `Supervisor.start_link/2`
+などを直接呼んで作った木)に対しては正しく動作しない。
+
 `Migratable` は `name` を `use` 時にコンパイル時固定するため、同じモジュールの
 複数インスタンスを同時に動かす用途(例: DynamicSupervisor配下で同一worker
 モジュールをN個立てる)には対応していない。そのようなケースは、`name` を
