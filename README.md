@@ -17,6 +17,7 @@ GenServer の状態やコンパイル済みモジュールを [Zenoh](https://ze
 | `MigSVtree.SupTree` | `{:supervisor, name, children}` / `{:dynsupervisor, name, children}` / `{:worker, child_spec}` というタグ付きタプルの木構造から、静的/動的な Supervisor tree を宣言的に構築する。`put_handoff/2` / `await_handoff/2` (transportのみ)、および `Supervisor.stop`/`start_link`まで含めた複合関数 `migrate_out/3` / `resume/2` で SV tree を丸ごと別 BEAM VM に引き継げる。 |
 | `MigSVtree.SmallSV` | `Supervisor` の薄いラッパー。`start_child/2`, `terminate_child/2`, `stop_child/3` を提供する。 |
 | `MigSVtree.SmallDSV` | `DynamicSupervisor` 版の `MigSVtree.SmallSV`。 |
+| `DynSVhook` | `use DynSVhook` するだけで、独自のDynamicSupervisorベースのモジュールを `MigSVtree.SupTree.derive_topology/2` の検出対象にできるマクロ。`init/1` をラップしてプロセス辞書にマーカーを立てるので、生の `DynamicSupervisor.start_link` をそのまま呼べる(`DynSVtest` 参照)。 |
 
 `MigSVtree.Handoff` は Zenoh セッションを `init/1` で開くため、このライブラリの
 Application からは自動起動しない。利用側のアプリケーションが自身の Supervisor
@@ -106,7 +107,18 @@ topology = MigSVtree.SupTree.derive_topology(:afo)
 踏襲しているだけで、`derive_topology/1` が新たに追加する制約ではない。
 
 `MigSVtree.SupTree.start_link/1` で組み立てた木以外(手で `Supervisor.start_link/2`
-などを直接呼んで作った木)に対しては正しく動作しない。
+などを直接呼んで作った木)に対しては、DynamicSupervisorノードの判定に使う
+`$initial_call`の比較対象が既定で `MigSVtree.SupTree.Dynamic` に固定されているため、
+そのままでは正しく動作しない。第2引数 `dynamic_module` に比較対象のモジュール名を
+渡せば判定を差し替えられる:
+
+    topology = MigSVtree.SupTree.derive_topology(:afo, MyApp.MyDynamicSupervisor)
+
+独自のDynamicSupervisorベースのモジュールに`use DynSVhook`しておけば、`start_link`は
+生の`DynamicSupervisor.start_link`をそのまま呼ぶだけでよく、`derive_topology/2`の
+第2引数にはその(`use DynSVhook`した)モジュール名自身を渡せばよい。組み立てから
+`derive_topology/2`呼び出しまでの一連の動作例は`lib/migsvtree/dynsvtest.ex`
+(`DynSVtest.run/0`、`mix run -e "DynSVtest.run()"`で実行可能)を参照。
 
 `Migratable` は `name` を `use` 時にコンパイル時固定するため、同じモジュールの
 複数インスタンスを同時に動かす用途(例: DynamicSupervisor配下で同一worker
@@ -114,6 +126,18 @@ topology = MigSVtree.SupTree.derive_topology(:afo)
 `start_link` の実行時引数として渡し `Handoff.get_state`/`put_state` を直接
 呼ぶ従来通りの書き方(`test/support/handoff_counter.ex`の
 `MigSVtree.Test.HandoffCounter`を参照)を使うこと。
+
+### 起動時に明示的にリセットしたい場合 (`start_link/2`)
+
+migrationによる再開ではなく、「今回の起動は明示的に初期状態からやり直したい」
+場合は `MigSVtree.SupTree.start_link/2` の `reset:` オプションが使える。
+`reset: %{name => initial_state}` を渡すと、`MigSVtree.Handoff.put_states/1`
+でそれぞれの初期値をZenoh側に書き込んでから木を起動する:
+
+```elixir
+reset = if mode == :a, do: %{afo: {0}, bar: {0}}, else: %{}
+MigSVtree.SupTree.start_link(topology, reset: reset)
+```
 
 ### 自己ハンドオフに注意(重要)
 
