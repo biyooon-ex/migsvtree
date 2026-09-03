@@ -194,39 +194,46 @@ defmodule MigSVtree.SupTree do
   (`$initial_call`が`MigSVtree.SupTree.Static`/`Dynamic`であることを見る)が
   成立しないため、正しく動作しない。
 
+  第2引数`dynamic_module`で、DynamicSupervisorかどうかの判定に使う
+  `$initial_call`の比較対象モジュールを差し替えられる(省略時は
+  `MigSVtree.SupTree.Dynamic`)。`MigSVtree.SupTree`を経由しない独自の
+  DynamicSupervisorベースのモジュールを判定対象にしたい場合は、そのモジュール名を
+  ここに渡す(`DynSVhook`/`DynSVtest`参照)。
+
   典型的な使い方:
 
       topology = MigSVtree.SupTree.derive_topology(:afo)
       :ok = MigSVtree.SupTree.migrate_out(:afo, :afo, topology)
   """
-  @spec derive_topology(atom() | pid()) :: node_spec()
-  def derive_topology(sup) do
+  @spec derive_topology(atom() | pid(), module()) :: node_spec()
+  def derive_topology(sup, dynamic_module \\ MigSVtree.SupTree.Dynamic) do
     pid =
       GenServer.whereis(sup) ||
         raise ArgumentError, "no such process: #{inspect(sup)}"
 
     name = registered_name!(pid)
 
-    if dynamic_supervisor?(pid) do
+    if dynamic_supervisor?(pid, dynamic_module) do
       {:dynsupervisor, name, []}
     else
       children =
         pid
         |> Supervisor.which_children()
-        |> Enum.map(&derive_child(pid, &1))
+        |> Enum.map(&derive_child(pid, &1, dynamic_module))
 
       {:supervisor, name, children}
     end
   end
 
-  defp derive_child(parent_pid, {id, child_pid, :worker, _modules}) when is_pid(child_pid) do
+  defp derive_child(parent_pid, {id, child_pid, :worker, _modules}, _dynamic_module)
+       when is_pid(child_pid) do
     {:ok, child_spec} = :supervisor.get_childspec(parent_pid, id)
     {:worker, Map.take(child_spec, [:id, :start, :restart, :shutdown, :type, :modules])}
   end
 
-  defp derive_child(_parent_pid, {_id, child_pid, :supervisor, _modules})
+  defp derive_child(_parent_pid, {_id, child_pid, :supervisor, _modules}, dynamic_module)
        when is_pid(child_pid) do
-    derive_topology(child_pid)
+    derive_topology(child_pid, dynamic_module)
   end
 
   defp registered_name!(pid) do
@@ -241,16 +248,16 @@ defmodule MigSVtree.SupTree do
     end
   end
 
-  # $initial_call を見て MigSVtree.SupTree.Dynamic かどうかを判定する。この
-  # 判定は、実際に相手にメッセージを送ってしまう他の方法(:sys.get_status/1の
+  # $initial_call を見て dynamic_module かどうかを判定する。この判定は、
+  # 実際に相手にメッセージを送ってしまう他の方法(:sys.get_status/1の
   # module tagはSupervisor/DynamicSupervisorどちらも:gen_serverで区別できない。
   # :supervisor.get_childspec/2 を DynamicSupervisor 相手に呼ぶと、
   # DynamicSupervisor.handle_call/3 が :get_childspec を処理できず
   # FunctionClauseError で相手のプロセスをクラッシュさせてしまう)を避けて、
   # 副作用なく安全に判定するため。
-  defp dynamic_supervisor?(pid) do
+  defp dynamic_supervisor?(pid, dynamic_module) do
     with {:dictionary, dict} <- Process.info(pid, :dictionary) do
-      match?({:supervisor, MigSVtree.SupTree.Dynamic, _arity}, dict[:"$initial_call"])
+      match?({:supervisor, ^dynamic_module, _arity}, dict[:"$initial_call"])
     end
   end
 
