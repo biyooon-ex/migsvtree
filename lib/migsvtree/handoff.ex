@@ -1,5 +1,6 @@
 defmodule MigSVtree.Handoff do
   use GenServer
+  require Logger
 
   @state_key_prefix "#{__MODULE__}/state"
   @term_key_prefix "#{__MODULE__}/term"
@@ -8,6 +9,7 @@ defmodule MigSVtree.Handoff do
   @await_timeout_ms 5_000
   @get_state_retry_max 3
   @get_state_retry_interval_ms 5
+  @reopen_backoff_ms 2_000
 
   def start_link(_opts \\ []), do: GenServer.start_link(__MODULE__, nil, name: __MODULE__)
 
@@ -194,15 +196,117 @@ defmodule MigSVtree.Handoff do
   @impl true
   def init(nil) do
     Process.flag(:trap_exit, true)
-    {:ok, session} = Zenohex.Session.open(MigSVtree.ZenohConfig.client_config())
-    {:ok, %{session: session, waiters: %{}}}
+
+    case Zenohex.Session.open(MigSVtree.ZenohConfig.client_config()) do
+      {:ok, session} ->
+        {:ok, %{session: session, waiters: %{}}}
+
+      {:error, reason} ->
+        # zenoh 1.9 では router 不達 (や設定不正・NIF エラー) で open が
+        # {:error, _} を返す。ここでクラッシュすると Supervisor の
+        # max_restarts を超えてアプリごと落ちるため、session なしで起動し、
+        # バックグラウンドで open を再試行する。
+        Logger.warning(
+          "MigSVtree.Handoff: Zenoh session open failed (#{inspect(reason)}); retrying in background"
+        )
+
+        {:ok, %{session: nil, waiters: %{}}, {:continue, :reopen}}
+    end
   end
 
   @impl true
+  def handle_continue(:reopen, state), do: try_reopen(state)
+
+  @impl true
   def terminate(_reason, state) do
-    Zenohex.Session.close(state.session)
+    if state.session, do: Zenohex.Session.close(state.session)
     :ok
   end
+
+  defp try_reopen(state) do
+    case Zenohex.Session.open(MigSVtree.ZenohConfig.client_config()) do
+      {:ok, session} ->
+        Logger.info("MigSVtree.Handoff: Zenoh session opened")
+        {:noreply, drain_deferred_waiters(%{state | session: session})}
+
+      {:error, reason} ->
+        Logger.warning(
+          "MigSVtree.Handoff: Zenoh session open retry failed (#{inspect(reason)}); " <>
+            "retrying in #{@reopen_backoff_ms}ms"
+        )
+
+        Process.send_after(self(), :reopen, @reopen_backoff_ms)
+        {:noreply, state}
+    end
+  end
+
+  # セッションが未確立の間に届いた await 呼び出しは subscriber を張れないまま
+  # 保留してある (subscriber_id: nil)。接続できたら一旦 `{:error, :not_connected}`
+  # で返し、呼び出し側の通常のリトライ経路 (session 有りの await) に載せ直させる。
+  defp drain_deferred_waiters(state) do
+    Enum.reduce(state.waiters, state, fn
+      {ref, %{subscriber_id: nil} = waiter}, acc ->
+        if waiter.timer_ref, do: Process.cancel_timer(waiter.timer_ref)
+        Process.demonitor(waiter.monitor_ref, [:flush])
+        GenServer.reply(waiter.from, {:error, :not_connected})
+        %{acc | waiters: Map.delete(acc.waiters, ref)}
+
+      {_ref, _waiter}, acc ->
+        acc
+    end)
+  end
+
+  # --- session 未確立時のフォールバック ---------------------------------------
+  # `session: nil` は open がまだ成功していない状態 (init での失敗 → :reopen 待ち)。
+  # put 系は fire-and-forget のセマンティクスを保って :ok、get 系は「無い」相当を
+  # 返し、クラッシュさせない。
+
+  @impl true
+  def handle_call({:put_state, _name, _state_value}, _from, %{session: nil} = state),
+    do: {:reply, :ok, state}
+
+  @impl true
+  def handle_call({:get_state, _name, default_state}, _from, %{session: nil} = state),
+    do: {:reply, default_state, state}
+
+  @impl true
+  def handle_call({:put_term, _key, _value}, _from, %{session: nil} = state),
+    do: {:reply, :ok, state}
+
+  @impl true
+  def handle_call({:get_term, _key}, _from, %{session: nil} = state),
+    do: {:reply, {:error, :not_connected}, state}
+
+  @impl true
+  def handle_call({:put_modules_and_term, _key, _modules, _term}, _from, %{session: nil} = state),
+    do: {:reply, :ok, state}
+
+  @impl true
+  def handle_call({:get_modules_and_term, _key}, _from, %{session: nil} = state),
+    do: {:reply, {:error, :not_connected}, state}
+
+  @impl true
+  def handle_call({:await, kind, id, timeout}, {pid, _tag} = from, %{session: nil} = state) do
+    # subscriber を張れないので、timer と monitor だけ張って保留する。
+    # 接続できたら drain_deferred_waiters/1 が処理する。
+    key_expr = await_key_expr(kind, id)
+    ref = make_ref()
+    timer_ref = schedule_timeout(ref, timeout)
+    monitor_ref = Process.monitor(pid)
+
+    waiter = %{
+      key_expr: key_expr,
+      kind: kind,
+      from: from,
+      subscriber_id: nil,
+      timer_ref: timer_ref,
+      monitor_ref: monitor_ref
+    }
+
+    {:noreply, put_in(state.waiters[ref], waiter)}
+  end
+
+  # --- session 確立済みの通常経路 -------------------------------------------------
 
   @impl true
   def handle_call({:put_state, name, state_value}, _from, state) do
@@ -297,6 +401,9 @@ defmodule MigSVtree.Handoff do
   end
 
   @impl true
+  def handle_info(:reopen, state), do: try_reopen(state)
+
+  @impl true
   def handle_info(%Zenohex.Sample{kind: :put, key_expr: key_expr}, state) do
     case find_waiter_by_key(state.waiters, key_expr) do
       nil -> {:noreply, state}
@@ -347,7 +454,7 @@ defmodule MigSVtree.Handoff do
   end
 
   defp cleanup_waiter(waiter) do
-    Zenohex.Subscriber.undeclare(waiter.subscriber_id)
+    if waiter.subscriber_id, do: Zenohex.Subscriber.undeclare(waiter.subscriber_id)
     if waiter.timer_ref, do: Process.cancel_timer(waiter.timer_ref)
     Process.demonitor(waiter.monitor_ref, [:flush])
   end

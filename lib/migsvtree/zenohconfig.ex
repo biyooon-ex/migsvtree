@@ -5,6 +5,11 @@ defmodule MigSVtree.ZenohConfig do
   peer モード (マルチキャストによる自動探索) だと環境によって router を
   見つけられないことがあるため、ここでは client モードで
   `zenohd_storage.json5` で起動したルーターに明示的に接続する。
+
+  なお zenoh 1.9 では `connect/endpoints` に到達できないと
+  `Zenohex.Session.open/1` は `{:error, _}` を返す (`connect/exit_on_failure`
+  や `connect/timeout_ms` を変えても回避できなかった)。router 不達でも
+  異常終了させたくない場合の再接続は `MigSVtree.Handoff` 側で行う。
   """
 
   @default_router_endpoint "tcp/127.0.0.1:7447"
