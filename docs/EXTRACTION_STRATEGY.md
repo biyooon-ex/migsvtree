@@ -8,7 +8,7 @@ migtree から汎用性の高いモジュールを独立ライブラリ migsvtre
 
 ### Context
 
-`~/git/migtree` は Zenoh + Handoff + 宣言的 Supervisor ツリーを組み合わせた個人実験プロジェクトで、`lib/migtree/` 配下に汎用性の高いモジュール（`SupTree`, `SmallSV`/`SmallDSV`, `Handoff`）とドメイン固有のデモコード（`SmallGS*`, `MigTree.test0`〜`test15`）が混在している。これらの汎用モジュールを独立したライブラリ `~/git/migsvtree` として切り出し、再利用可能な形に整理する。
+`~/git/mig/migtree` は Zenoh + Handoff + 宣言的 Supervisor ツリーを組み合わせた個人実験プロジェクトで、`lib/migtree/` 配下に汎用性の高いモジュール（`SupTree`, `SmallSV`/`SmallDSV`, `Handoff`）とドメイン固有のデモコード（`SmallGS*`, `MigTree.test0`〜`test15`）が混在している。これらの汎用モジュールを独立したライブラリ `~/git/mig/migsvtree` として切り出し、再利用可能な形に整理する。
 
 制約:
 - **依存方向は一方向**: migsvtree は migtree に依存しない。migtree が migsvtree に依存する。
@@ -22,7 +22,7 @@ migtree から汎用性の高いモジュールを独立ライブラリ migsvtre
 
 ### 現状調査の要約
 
-**migtree 側 (`~/git/migtree`)**
+**migtree 側 (`~/git/mig/migtree`)**
 - `lib/migtree/suptree.ex` (`SupTree`/`SupTree.Static`/`SupTree.Dynamic`): 完全に汎用。Zenoh/Handoff 非依存の宣言的 Supervisor ツリー構築。最も低摩擦な抽出候補。
 - `lib/migtree/smallsv.ex`, `smalldsv.ex` (`SmallSV`/`SmallDSV`): Supervisor/DynamicSupervisor の薄い汎用ラッパー。SupTree と機能重複あり。
 - `lib/migtree/handoff.ex` (`Handoff`): `put_state/get_state`, `put_module/get_module`, `put_term/get_term` という汎用的な API 形状だが、実装は `Zenohex`/`ZenohAckPut` に直結。
@@ -32,7 +32,7 @@ migtree から汎用性の高いモジュールを独立ライブラリ migsvtre
 - `test/migtree_test.exs`: `mix new` のデフォルトのまま。存在しない `MigTree.hello/0` を参照しており現在壊れている（今回のスコープ外の既知issueとして扱う）。
 - `mix.exs`: `elixir "~> 1.20"`、deps は `zenohex ~> 0.9.0` と git 依存 `zenohackput`。
 
-**migsvtree 側 (`~/git/migsvtree`)**
+**migsvtree 側 (`~/git/mig/migsvtree`)**
 - `mix new --sup` で生成された初期状態のみ（`Migsvtree`, `Migsvtree.Application` ともにボイラープレート、リネーム対象）。deps は空。
 
 ### この時点で立てた計画（Phase 1〜5）
@@ -44,7 +44,7 @@ migtree から汎用性の高いモジュールを独立ライブラリ migsvtre
 - `mix.exs` に `zenohex`, `zenohackput` を追加。
 - 移植するモジュール群の名前空間は `MigSVtree.*` に統一する。
 - `MigSVtree.Application` が `MigSVtree.Handoff` を子として起動するよう更新し、利用側（migtree）で個別に Handoff を起動する必要をなくす。*（→ 実装時にこの方針は変更された。後述）*
-- 本戦略ドキュメント自体を `~/git/migsvtree/docs/EXTRACTION_STRATEGY.md` として保存する。
+- 本戦略ドキュメント自体を `~/git/mig/migsvtree/docs/EXTRACTION_STRATEGY.md` として保存する。
 
 **Phase 2: Handoff の移植（最優先）**
 - `migtree/lib/migtree/handoff.ex` と `zenohconfig.ex` を `MigSVtree.Handoff` / `MigSVtree.ZenohConfig` としてほぼそのまま移植。
@@ -424,8 +424,8 @@ put した直後に自分で get する」という書き方をしていた。�
 
 ## 検証方法
 
-- 各変更後、`cd ~/git/migsvtree && mix compile` / `mix test`（および `mix test --include zenoh`、要 `zenohd`）で確認 — **済**（2026-08-18 時点で全件パス）。
-- Phase 4 実施後は、`cd ~/git/migtree && iex -S mix` から `MigTree.test15()` 等を実行し、`MigSVtree.Handoff` 経由のコード転送（`put_module`/`get_module`）、`MigSVtree.SupTree` 経由のツリー再構築が従来通り動作することを確認する — **未実施**。
+- 各変更後、`cd ~/git/mig/migsvtree && mix compile` / `mix test`（および `mix test --include zenoh`、要 `zenohd`）で確認 — **済**（2026-08-18 時点で全件パス）。
+- Phase 4 実施後は、`cd ~/git/mig/migtree && iex -S mix` から `MigTree.test15()` 等を実行し、`MigSVtree.Handoff` 経由のコード転送（`put_module`/`get_module`）、`MigSVtree.SupTree` 経由のツリー再構築が従来通り動作することを確認する — **未実施**。
 - 最終的に `mix deps.tree`（migtree 側）で migtree → migsvtree の一方向依存になっていること（migsvtree が migtree を参照していないこと）を確認する — **未実施**。
 
 ## 2026-08-20: `phototaxis2` を実例にした `Migratable`/`migrate_out`/`resume` の追加

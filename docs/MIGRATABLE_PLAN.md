@@ -9,9 +9,9 @@
 
 ユーザーからの明示的な変更点:
 1. カウント表示とブザーを1つのWorkerではなく**2つの独立したworker**に分割する。
-2. 移行の実装に独自コードではなく **`~/git/migsvtree`** を使う。
+2. 移行の実装に独自コードではなく **`~/git/mig/migsvtree`** を使う。
 
-**設計方針の転換(重要)**: 当初、`~/git/migsvtree`の現行API(`Handoff.get_state/put_state`, `SupTree.put_handoff/await_handoff`)をそのまま呼び出す形で計画したが、ユーザーから明確な方向修正があった。
+**設計方針の転換(重要)**: 当初、`~/git/mig/migsvtree`の現行API(`Handoff.get_state/put_state`, `SupTree.put_handoff/await_handoff`)をそのまま呼び出す形で計画したが、ユーザーから明確な方向修正があった。
 
 > migsvtreeの最終目標は「SV/DSVをよく理解したプログラマが、BEAM間移行を全く想定せずに素直に組んだSVツリー」に、**プログラマがほぼ手を入れずに**移行機能を追加できる独立ライブラリにすること。停止・再起動の順序は最初からSupervisor標準の仕組みに委ねられている(=すでに正しい)前提で、そこに「呼ぶ・useする・既存モジュールを一部オーバーライドするmacro」といった手法で移行機能を足したい。
 
@@ -22,7 +22,7 @@
 - 移行の単位: ブザーworkerとLEDカウンタworkerは常に2つまとめて1単位で移行。
 - 実行環境: まずホスト上で`MockI2C`を使い動作確認する版を作る(過去の`phototaxis`の`Mix.target()`分岐パターンを踏襲すれば、後からNerves対応を追加するのは低コスト)。今回はNerves関連の足回りは対象外。
 
-この計画は **(A) `~/git/migsvtree` へのAPI拡張** と **(B) `~/git/phototaxis2` の実装**、2つのリポジトリにまたがる。
+この計画は **(A) `~/git/mig/migsvtree` へのAPI拡張** と **(B) `~/git/phototaxis2` の実装**、2つのリポジトリにまたがる。
 
 ---
 
@@ -234,7 +234,7 @@ end
 
 **→ 上記「確定: stateは個別put/get(`ZenohAckPut`不使用)」により解決した。以下は発見時の記録として残す。**
 
-ユーザーが席を外している間に`~/git/migsvtree/deps/zenohackput/lib/zenohackput.ex`の実ソースを確認し、`MigSVtree.Handoff.put_state/2`(`lib/migsvtree/handoff.ex:164-168`)まわりに、`migrate_out`の設計とは別に独立した具体的なリスクを発見した。実装着手前にどこかで対応方針を決めた方がよい。
+ユーザーが席を外している間に`~/git/mig/migsvtree/deps/zenohackput/lib/zenohackput.ex`の実ソースを確認し、`MigSVtree.Handoff.put_state/2`(`lib/migsvtree/handoff.ex:164-168`)まわりに、`migrate_out`の設計とは別に独立した具体的なリスクを発見した。実装着手前にどこかで対応方針を決めた方がよい。
 
 **発見した事実**:
 1. `MigSVtree.Handoff`の`handle_call({:put_state, name, state_value}, ...)`は `:ok = ZenohAckPut.put(state.session, state_key_expr(name), payload)` という**ハードマッチ**をしている(`lib/migsvtree/handoff.ex:166`)。
@@ -331,11 +331,11 @@ config :phototaxis2, mock_illuminance: 100
 
 ## 検証手順
 
-**前提(Elixir外)**: `~/git/migsvtree`の`zenohd_storage.json5`で`zenohd`を1つ起動(`zenohd -c zenohd_storage.json5`)。
+**前提(Elixir外)**: `~/git/mig/migsvtree`の`zenohd_storage.json5`で`zenohd`を1つ起動(`zenohd -c zenohd_storage.json5`)。
 
 ### Phase 0: migsvtree拡張の単体検証
 
-1. `cd ~/git/migsvtree && mix compile --warnings-as-errors`
+1. `cd ~/git/mig/migsvtree && mix compile --warnings-as-errors`
 2. `mix test`(`:zenoh`除外、既存回帰確認) → `mix test --include zenoh`(`zenohd`起動要、新規`Migratable`/`migrate_out`/`resume`テスト含め全件パス確認)。
 
 ### Phase A: phototaxis2 単体ノードでのカウント+ビープ確認
@@ -372,7 +372,7 @@ migsvtreeはZenoh経由なので分散Erlangのノード名は不要、`iex -S m
 
 ## 実装対象ファイル
 
-**`~/git/migsvtree`**:
+**`~/git/mig/migsvtree`**:
 - `lib/migsvtree/handoff.ex`(`put_state/2`から`ZenohAckPut`依存を除去)
 - `lib/migsvtree/migratable.ex`(新規)
 - `lib/migsvtree/sup_tree.ex`(`migrate_out/3`, `resume/2`追加)

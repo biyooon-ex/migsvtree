@@ -4,7 +4,7 @@ GenServer の状態やコンパイル済みモジュールを [Zenoh](https://ze
 やり取りするための `MigSVtree.Handoff`、および宣言的な Supervisor ツリー構築の
 ための `MigSVtree.SupTree` などを提供する、独立利用可能なユーティリティライブラリ。
 
-[~/git/migtree](../migtree) の実験プロジェクトから、汎用性の高いモジュールを
+[~/git/mig/migtree](../migtree) の実験プロジェクトから、汎用性の高いモジュールを
 切り出して作られている。migsvtree 自体は migtree に依存しない。
 
 ## 構成
