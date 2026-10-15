@@ -20,6 +20,24 @@ defmodule MigSVtree.SupTree do
   ルートも子と同じ形式のノードとして `start_link/1` に渡す。例えば
   `MigSVtree.SupTree.start_link({:supervisor, :afo, [{:supervisor, :bar, [...]}]})`
   のように、ネストした子と同じ書き方でルートを表せる。
+
+  ## Telemetry
+
+  以下の関数は `:telemetry.span/3` 形式で `[:migsvtree, <name>, :start | :stop |
+  :exception]` を発行する(`:stop`/`:exception` の measurements には `duration`
+  (native time unit) が入る)。戻り値・副作用は発行の有無で変わらない。
+
+  | 関数 | `<name>` | metadata (`:start`) | `:stop` で追加される metadata |
+  | --- | --- | --- | --- |
+  | `migrate_out/3` | `:migrate_out` | `sv_name`, `key` | `result` (`:ok`/`:error`) |
+  | `await_handoff/2` | `:await_handoff` | `key` | `result`, `modules_loaded` (ロードしたモジュール数) |
+  | `start_link/1,2` | `:start_link` | `sv_name`, `reset` (`reset:` が空でないmapか) | `result` |
+
+  `result: :error` のときは、`{:error, reason}` の `reason` も `reason` キーに入る。
+
+  `:exception` の metadata には `:telemetry.span/3` 標準の `kind`/`reason`/
+  `stacktrace` が加わる。handler は呼び出し元プロセス内で同期的に実行される
+  ので、重い処理(I/O等)をしないこと。
   """
 
   @type node_spec ::
@@ -29,10 +47,19 @@ defmodule MigSVtree.SupTree do
 
   @spec start_link({:supervisor, atom(), [node_spec()]} | {:dynsupervisor, atom(), [node_spec()]}) ::
           Supervisor.on_start()
-  def start_link({:supervisor, name, children}) when is_list(children),
+  def start_link(topology), do: span_start_link(topology, false)
+
+  defp span_start_link({_kind, name, _children} = topology, reset?) do
+    :telemetry.span([:migsvtree, :start_link], %{sv_name: name, reset: reset?}, fn ->
+      result = do_start_link(topology)
+      {result, Map.merge(%{sv_name: name, reset: reset?}, result_meta(result))}
+    end)
+  end
+
+  defp do_start_link({:supervisor, name, children}) when is_list(children),
     do: MigSVtree.SupTree.Static.start_link(name, children)
 
-  def start_link({:dynsupervisor, name, children}) when is_list(children),
+  defp do_start_link({:dynsupervisor, name, children}) when is_list(children),
     do: MigSVtree.SupTree.Dynamic.start_link(name, children)
 
   @doc """
@@ -50,11 +77,10 @@ defmodule MigSVtree.SupTree do
   """
   @spec start_link(node_spec(), keyword()) :: Supervisor.on_start()
   def start_link(topology, opts) do
-    opts
-    |> Keyword.get(:reset, %{})
-    |> MigSVtree.Handoff.put_states()
+    reset = Keyword.get(opts, :reset, %{})
+    MigSVtree.Handoff.put_states(reset)
 
-    start_link(topology)
+    span_start_link(topology, map_size(reset) > 0)
   end
 
   @doc false
@@ -119,6 +145,13 @@ defmodule MigSVtree.SupTree do
   """
   @spec await_handoff(term(), timeout()) :: {:ok, node_spec()} | {:error, :timeout | term()}
   def await_handoff(key, timeout \\ :infinity) do
+    :telemetry.span([:migsvtree, :await_handoff], %{key: key}, fn ->
+      {result, modules_loaded} = do_await_handoff(key, timeout)
+      {result, Map.merge(%{key: key, modules_loaded: modules_loaded}, result_meta(result))}
+    end)
+  end
+
+  defp do_await_handoff(key, timeout) do
     case MigSVtree.Handoff.await_modules_and_term(key, timeout) do
       {:ok, %{modules: modules, term: topology}} ->
         Enum.each(modules, fn %{module: module, filename: filename, binary: binary} ->
@@ -126,10 +159,10 @@ defmodule MigSVtree.SupTree do
           :code.load_binary(module, filename, binary)
         end)
 
-        {:ok, topology}
+        {{:ok, topology}, length(modules)}
 
       {:error, reason} ->
-        {:error, reason}
+        {{:error, reason}, 0}
     end
   end
 
@@ -152,9 +185,17 @@ defmodule MigSVtree.SupTree do
   @spec migrate_out(sv_name :: atom(), key :: term(), topology :: node_spec()) ::
           :ok | {:error, term()}
   def migrate_out(sv_name, key, topology) do
-    :ok = Supervisor.stop(sv_name)
-    put_handoff(key, topology)
+    :telemetry.span([:migsvtree, :migrate_out], %{sv_name: sv_name, key: key}, fn ->
+      :ok = Supervisor.stop(sv_name)
+      result = put_handoff(key, topology)
+      {result, Map.merge(%{sv_name: sv_name, key: key}, result_meta(result))}
+    end)
   end
+
+  defp result_meta(:ok), do: %{result: :ok}
+  defp result_meta({:ok, _}), do: %{result: :ok}
+  defp result_meta({:error, reason}), do: %{result: :error, reason: reason}
+  defp result_meta(other), do: %{result: :error, reason: other}
 
   @doc """
   `await_handoff/2` で届いたツリーをそのまま起動する。

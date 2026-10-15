@@ -676,3 +676,38 @@ phototaxis2をNerves実機(BeagleBone Green)向けにビルドし
 巻き添えで起動できなくなる)。将来的には`Handoff.init/1`が接続失敗を
 寛容に扱う(非致命的にする)か、ドライバ群の起動が`Handoff`の生死に
 依存しない構造にするか、といった対応が考えられるが、今回は見送った。
+
+## 2026-10-15: v0.2.0 — `:telemetry` イベントと `Handoff.connected?/0` の追加
+
+### Context
+
+phototaxis に「supervisor木がEdge間を移動する様子」を可視化するダッシュボード
+(`phototaxis_dashboard`)を追加するにあたり、移行の各段階とその所要時間を
+正確に観測したい(phototaxis の `docs/spec_phototaxis_dashboard.md` 4.1)。
+状態の差分から推測するのではなく、ライブラリ自身がイベントを出す形にした
+(phototaxis 以外の利用者も同じ仕組みで観測できる)。
+
+### 変更内容
+
+- 依存に `{:telemetry, "~> 1.0"}` を追加。
+- `MigSVtree.SupTree` の以下を `:telemetry.span/3` で包んだ。戻り値・副作用は変えていない。
+  - `migrate_out/3` → `[:migsvtree, :migrate_out, ...]`(metadata: `sv_name`, `key`, `:stop`で`result`。失敗時は`reason`も)
+  - `await_handoff/2` → `[:migsvtree, :await_handoff, ...]`(metadata: `key`, `:stop`で`result`・`modules_loaded`)
+  - `start_link/1,2` → `[:migsvtree, :start_link, ...]`(metadata: `sv_name`, `reset`, `:stop`で`result`)。
+    `start_link/2` は内部で `start_link/1` を呼んでいたが、span が二重にならないよう共通の内部関数経由にした。
+- `MigSVtree.Handoff.connected?/0` を追加(Zenohセッション確立済みか)。監視・表示用で、これまで利用側は
+  `:sys.get_state/1` で内部状態の `session` を覗くしかなかった。
+- 公開APIが増えたためマイナーバージョンを上げて v0.2.0 とした。
+
+### 注意点
+
+- telemetry の handler は呼び出し元プロセス(`migrate_out/3` なら tree の外側のオーケストレータ、
+  `await_handoff/2` なら待ち受け側)で同期的に実行される。handler 内で重い処理をしないこと
+  (phototaxis 側の `Phototaxis.Reporter` は handler 内では cast するだけにしている)。
+- `migrate_out/3` を tree が存在しない状態で呼ぶと、従来どおり `Supervisor.stop/1` が exit する。
+  このとき `[:migsvtree, :migrate_out, :exception]` が `kind: :exit` で発行される。
+
+### テスト
+
+`test/migsvtree/sup_tree_telemetry_test.exs` を追加(live zenohd が必要なものは `:zenoh` タグ)。
+`mix test --include zenoh` で 62 件すべて通過。

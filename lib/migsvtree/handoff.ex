@@ -14,6 +14,13 @@ defmodule MigSVtree.Handoff do
   def start_link(_opts \\ []), do: GenServer.start_link(__MODULE__, nil, name: __MODULE__)
 
   @doc """
+  Zenoh セッションが確立しているか(`true`)、router 不達などで未確立のまま
+  バックグラウンドで再接続を試みているか(`false`)を返す。監視・表示用。
+  """
+  @spec connected?() :: boolean()
+  def connected?, do: GenServer.call(__MODULE__, :connected?)
+
+  @doc """
   `name` (終了したプロセスの登録名) と `state` をセットにして Zenoh に put する。
 
   素の `Zenohex.Session.put/4` (fire-and-forget、read-after-write の確認なし)
@@ -262,6 +269,9 @@ defmodule MigSVtree.Handoff do
   # 返し、クラッシュさせない。
 
   @impl true
+  def handle_call(:connected?, _from, state), do: {:reply, state.session != nil, state}
+
+  @impl true
   def handle_call({:put_state, _name, _state_value}, _from, %{session: nil} = state),
     do: {:reply, :ok, state}
 
@@ -383,6 +393,7 @@ defmodule MigSVtree.Handoff do
           Zenohex.Session.declare_subscriber(state.session, key_expr, self(),
             allowed_origin: :remote
           )
+
         ref = make_ref()
         timer_ref = schedule_timeout(ref, timeout)
         monitor_ref = Process.monitor(pid)

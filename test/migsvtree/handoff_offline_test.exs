@@ -15,6 +15,7 @@ defmodule MigSVtree.HandoffOfflineTest do
     # init は {:error, _} を握りつぶし session: nil で起動、:reopen をスケジュール。
     assert Process.alive?(pid)
     assert %{session: nil} = :sys.get_state(pid)
+    refute MigSVtree.Handoff.connected?()
 
     # session 未確立でも put 系は :ok (fire-and-forget)、get 系は default。
     assert :ok = MigSVtree.Handoff.put_state(:offline_test_name, 123)

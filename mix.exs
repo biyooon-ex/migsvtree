@@ -4,7 +4,7 @@ defmodule MigSVtree.MixProject do
   def project do
     [
       app: :migsvtree,
-      version: "0.1.5",
+      version: "0.2.0",
       elixir: "~> 1.20",
       start_permanent: Mix.env() == :prod,
       elixirc_paths: elixirc_paths(Mix.env()),
@@ -27,6 +27,7 @@ defmodule MigSVtree.MixProject do
   defp deps do
     [
       {:zenohex, "~> 0.9.0"},
+      {:telemetry, "~> 1.0"},
       {:zenohackput, git: "https://github.com/kikuyuta/zenohackput.git"}
     ]
   end
