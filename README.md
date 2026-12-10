@@ -1,261 +1,272 @@
 # MigSVtree
 
-GenServer の状態やコンパイル済みモジュールを [Zenoh](https://zenoh.io/) 経由で
-やり取りするための `MigSVtree.Handoff`、および宣言的な Supervisor ツリー構築の
-ための `MigSVtree.SupTree` などを提供する、独立利用可能なユーティリティライブラリ。
+Supervisor のツリーを、動いている BEAM から別の BEAM へ [Zenoh](https://zenoh.io/)
+経由で引き継ぐためのライブラリ。ツリーの形（topology）とワーカーのモジュール
+（コンパイル済みの object code）を宛先の BEAM に送り、各ワーカーの状態は Zenoh
+の Storage を通して引き継ぐ。
 
-[~/git/mig/migtree](../migtree) の実験プロジェクトから、汎用性の高いモジュールを
-切り出して作られている。migsvtree 自体は migtree に依存しない。
+- BEAM（Mac、Linux、Nerves）では [Zenohex](https://github.com/biyooon-ex/zenohex)、
+  AtomVM（ESP32）では ZenohexPico を使う。
+- 宛先は [bns](https://github.com/biyooon-ex/bns) の名前（blid）か ID（buid）で
+  指定する。
+
+設計の経緯と決定は [docs/zenohex_pico_handoff.md](docs/zenohex_pico_handoff.md)
+にある（以下の「決定 N」はそこでの番号）。
 
 ## 構成
 
 | モジュール | 役割 |
 | --- | --- |
-| `MigSVtree.Handoff` | プロセス名や任意のキーに紐づけて、状態・コンパイル済みモジュール群・任意の値を Zenoh に put / get / await するユーティリティ。 |
-| `MigSVtree.Migratable` | `use MigSVtree.Migratable, name: name` を追加するだけで、GenServer を `MigSVtree.SupTree` によるBEAM間移行の対象にする macro。`init/1`/`terminate/2`/`trap_exit` を手書きする必要がなくなる(詳細は後述)。 |
-| `MigSVtree.ZenohConfig` | ルーターへ client モードで接続するための Zenoh 設定 (`zenohd_storage.json5` で起動したルーター宛)。 |
-| `MigSVtree.SupTree` | `{:supervisor, name, children}` / `{:dynsupervisor, name, children}` / `{:worker, child_spec}` というタグ付きタプルの木構造から、静的/動的な Supervisor tree を宣言的に構築する。`put_handoff/2` / `await_handoff/2` (transportのみ)、および `Supervisor.stop`/`start_link`まで含めた複合関数 `migrate_out/3` / `resume/2` で SV tree を丸ごと別 BEAM VM に引き継げる。 |
-| `MigSVtree.SmallSV` | `Supervisor` の薄いラッパー。`start_child/2`, `terminate_child/2`, `stop_child/3` を提供する。 |
-| `MigSVtree.SmallDSV` | `DynamicSupervisor` 版の `MigSVtree.SmallSV`。 |
-| `DynSVhook` | `use DynSVhook` するだけで、独自のDynamicSupervisorベースのモジュールを `MigSVtree.SupTree.derive_topology/2` の検出対象にできるマクロ。`init/1` をラップしてプロセス辞書にマーカーを立てるので、生の `DynamicSupervisor.start_link` をそのまま呼べる(`DynSVtest` 参照)。 |
+| `MigSVtree.SupTree` | `{:supervisor, name, children}` / `{:dynsupervisor, name, children}` / `{:worker, child_spec}` というタプルの木から Supervisor のツリーを組み立てる。`migrate_out/4` / `resume/3` でツリーを丸ごと別の BEAM に引き継ぐ。 |
+| `MigSVtree.Handoff` | Zenoh の上で、ワーカーの状態（`put_state` / `get_state`）と、宛先の BEAM に送る「ハンドオフ」（topology とモジュール。`send_bundle` / `await_bundle`）を扱う GenServer。 |
+| `MigSVtree.Migratable` | `use MigSVtree.Migratable, name: name` で、GenServer の `init/1` が状態を読み、`terminate/2` が状態を書くようにするマクロ。 |
+| `MigSVtree.SmallSV` / `MigSVtree.SmallDSV` | `Supervisor` / `DynamicSupervisor` の薄いラッパー。 |
+| `DynSVhook` | 自前の DynamicSupervisor を `SupTree.derive_topology/2` に認識させるマクロ（`DynSVtest` に例）。 |
 
-`MigSVtree.Handoff` は Zenoh セッションを `init/1` で開くため、このライブラリの
-Application からは自動起動しない。利用側のアプリケーションが自身の Supervisor
-tree に `MigSVtree.Handoff` を子として明示的に追加すること。
+## 必要なもの
 
-## SV tree を別の BEAM VM に丸ごと引き継ぐ (`:afo` → `:bar`)
+- **zenohd がどこかで動いていること**（決定 12）。migsvtree は zenohd の
+  設定ファイルを用意しない。zenohd に要るのは次のとおり。
+  - migsvtree のキー `migsvtree/v0.2/**`（`MigSVtree.Handoff.prefix/0`）を
+    含む Storage。版が上がると接頭辞も変わるので、`migsvtree/**` にしておくと
+    よい。
+  - bns の要件（`bns/**` の Storage と、読み取りのできる adminspace）。
+    詳しくは bns の README。
 
-`:afo` という BEAM VM 上で動いている SV tree を、何らかの理由で停止して
-別の BEAM VM `:bar` に引き継ぎ、動作の連続性を保ちたい場合を想定している。
-`:afo`/`:bar` は同一 LAN でもインターネット越しでもよく、どちらも同じ
-`zenohd` (または連携する zenoh router) に接続できることだけが前提。
+  ```json5
+  {
+    mode: "router",
+    listen: { endpoints: ["tcp/0.0.0.0:7447"] },
+    adminspace: { enabled: true, permissions: { read: true, write: false } },
+    plugins: {
+      storage_manager: {
+        storages: {
+          migsvtree: { key_expr: "migsvtree/**", volume: "memory" },
+          bns: { key_expr: "bns/**", volume: "memory" },
+        },
+      },
+    },
+  }
+  ```
 
-各workerは `use MigSVtree.Migratable, name: name` を追加するだけで移行可能に
-なる(`init/1`/`terminate/2`/`trap_exit` を手書きする必要はない):
+- Elixir 1.20 / OTP 29（開発に使った版）。
+- Zenohex（`~> 0.10`）か ZenohexPico（`== 0.1.0-alpha.5`）のどちらか。
+  migsvtree ではどちらも optional なので、アプリが使う方を deps に足す。
+
+## インストール
+
+```elixir
+def deps do
+  [
+    {:migsvtree, github: "biyooon-ex/migsvtree"},
+    # BEAM（Mac、Linux、Nerves）では
+    {:zenohex, "~> 0.10"}
+    # AtomVM（ESP32）では
+    # {:zenohex_pico, "== 0.1.0-alpha.5"}
+  ]
+end
+```
+
+開発用のマシンで ZenohexPico をコンパイルするときは
+`ZENOHEX_PICO_AUTO_GIT_CLONE=1` を付ける（付けないと zenoh-pico を取ってくるか
+聞かれて止まる）。
+
+## 起動のしかた
+
+migsvtree は Zenoh のセッションを開かない（決定 1、3）。アプリがセッションを
+開き、bns と `MigSVtree.Handoff` にそれを渡す。セッションを持つプロセスを先頭に
+した `one_for_all` の Supervisor の下に置くと、セッションが壊れたときに全部が
+新しいセッションで起動し直す。
+
+```elixir
+children = [
+  MyApp.ZenohSession,
+  {Bns, session: {MyApp.ZenohSession, :session, []}, blid: "bbg"},
+  {MigSVtree.Handoff, session: {MyApp.ZenohSession, :session, []}},
+  MyApp.Migrator
+]
+
+Supervisor.start_link(children, strategy: :one_for_all)
+```
+
+`MyApp.ZenohSession` はセッションを開いて持っておくだけのプロセス（例えば
+`Agent`）。セッションの開き方は bns の README にある。`MigSVtree.Handoff` の
+オプションは次のとおり。
+
+| オプション | 既定 | 意味 |
+| --- | --- | --- |
+| `:session` | （必須） | Zenoh のセッション、またはそれを返す `{M, F, A}` |
+| `:name` | `MigSVtree.Handoff` | 登録名。ほかの関数の `server` / `:handoff` に同じ名前を渡す |
+| `:bns` | `Bns` | この BEAM の buid を知っている bns の登録名 |
+| `:zenoh` | `Bns.Zenoh.default_impl/0` | `Zenohex` か `ZenohexPico` |
+| `:poll_interval_ms` | 1000 | ZenohexPico でのポーリングの間隔（決定 15） |
+| `:poll_get_timeout_ms` | 500 | ZenohexPico でのポーリングの get のタイムアウト |
+
+`:poll_interval_ms` と `:poll_get_timeout_ms` は `config :migsvtree, ...` でも
+指定でき、動いている間は `MigSVtree.Handoff.set_poll_interval/2` で変えられる。
+
+## ツリーを別の BEAM に引き継ぐ
+
+各ワーカーは `use MigSVtree.Migratable` を足すだけで、状態を引き継げるように
+なる。
 
 ```elixir
 defmodule MyWorker do
   use MigSVtree.Migratable, name: :my_worker
 
   def start_link(default \\ 0), do: GenServer.start_link(__MODULE__, default, name: :my_worker)
-  # 以降、handle_call/handle_cast/handle_info など通常のGenServerロジックだけ書けばよい
+  # あとは handle_call などをふつうに書く
 end
 ```
 
-移行の停止・再起動は `MigSVtree.SupTree.migrate_out/3` / `resume/2` という
-複合関数1つずつで完結する:
+送る側（ツリーの外のプロセスから呼ぶ。ツリーの中から呼ぶとデッドロックする）:
 
 ```elixir
-# :afo (送る側、tree外のプロセスから呼ぶこと — supervisorの子孫から呼ぶと
-# デッドロックする)
-:ok = MigSVtree.SupTree.migrate_out(:afo, :afo, current_topology)
+topology = {:supervisor, :afo, [{:worker, MyWorker.child_spec(0)}]}
+{:ok, _} = MigSVtree.SupTree.start_link(topology)
+# ...
+:ok = MigSVtree.SupTree.migrate_out(:afo, :afo, topology, to: "cores3")
 ```
+
+受け取る側:
 
 ```elixir
-# :bar (受け取る側、起動直後から busy waiting せずに待ち受ける)
-{:ok, _pid} = MigSVtree.SupTree.resume(:afo, :infinity)
+{:ok, pid} = MigSVtree.SupTree.resume(:afo, :infinity)
 ```
 
-`migrate_out/3` は内部で `Supervisor.stop/1` → `put_handoff/2` の順序を保証し、
-`resume/2` は `await_handoff/2` → `start_link/1` を1回でやってくれる。より
-低レベルな `put_handoff/2` / `await_handoff/2` (topology/moduleのtransportのみ)
-を個別に組み合わせて使うこともできる:
+- `migrate_out/4` は、宛先を決めて生きていることを bns で確かめ、
+  `Supervisor.stop/1` でツリーを止め（各ワーカーが `terminate/2` で状態を
+  書く）、topology とワーカーのモジュールを宛先に送り、受け取り側の確認を待つ。
+  宛先が決まらなければ、ツリーを止めずにエラーを返す。
+- `resume/3` は、自分宛てのハンドオフが届くまで待ち、モジュールをロードして
+  ツリーを起動する。各ワーカーは `init/1` で状態を読む。ハンドオフが先に
+  届いていれば、すぐに受け取る。
+- ハンドオフは宛先の BEAM ごとのキーに送られ、受け取り側が「受け取った」印を
+  書いて送り手に知らせる（決定 8、19）。同じハンドオフを 2 回受け取ることは
+  無い。
 
-```elixir
-# :afo (送る側、SV tree を停止する直前)
-:ok = MigSVtree.SupTree.put_handoff(:afo, current_topology)
-Supervisor.stop(:afo)
-```
+`to:` に書けるもの（決定 9、10）:
 
-```elixir
-# :bar (受け取る側)
-{:ok, topology} = MigSVtree.SupTree.await_handoff(:afo, :infinity)
-{:ok, _pid} = MigSVtree.SupTree.start_link(topology)
-```
+| `to:` | 宛先 |
+| --- | --- |
+| blid（例 `"cores3"`） | その名前を名乗っている BEAM |
+| buid（UUID の形。大文字でもよい） | その buid の BEAM（blid を名乗っているものに限る） |
+| 省略 | 自分以外に名前を持つ BEAM がちょうど 1 つならそれ。0 個なら `{:error, :no_destination}`、2 個以上なら `{:error, {:ambiguous, blids}}` |
 
-`put_handoff/2` は `topology` を辿って参照されている全ワーカーモジュールを
-自動的に集めて一緒に送るので、呼び出し側でモジュールを列挙する必要はない。
-`await_handoff/2` は Zenoh の subscribe を使って push で起こされるまで
-待つ(ポーリングしない)ので、`:infinity` を渡して起動直後から無期限に
-待ち続けることもできる。
+両方のノードが同じコードで動き、生きている方が送り手になるような 1 対 1 の
+構成では、`to:` を省けば両方を同じ設定のままにできる。
 
-各ワーカー自身の状態は対象外で、木を `Supervisor.stop/1` でグレースフルに
-停止すれば各ワーカーが自分の `terminate/2` で `MigSVtree.Handoff.put_state/2`
-し、`:bar` 側で `SupTree.start_link/1` すれば各ワーカーの `init/1` が自分で
-`get_state` する、という既存の仕組みがそのまま機能する(`use
-MigSVtree.Migratable` を使えばこの2行すら書かなくてよい)。
+その他のオプション: `:ack_timeout`（受け取り側の確認を待つ時間。既定
+5000 ms。確認が取れなければ `{:error, :ack_timeout}`。送ったものは残るので、
+あとで受け取り側が受け取ればツリーはそちらで動く）、`:handoff`
+（`MigSVtree.Handoff` の登録名）。
 
-DynamicSupervisor ノードで実行中に動的追加された子は `topology` (静的な
-定義)には含まれないため、引き継ぎ後の木には反映されない。
+ツリーの停止と起動を自分で行いたいときは、`put_handoff/3`（送るだけ）と
+`await_handoff/3`（受け取ってモジュールをロードし、topology を返すだけ）を使う。
 
-### `topology` を手書きせず、実行中の木から自動的に組み立てる
+### 注意
 
-`current_topology` を毎回手で書き下ろす代わりに、`MigSVtree.SupTree.derive_topology/1`
-にルートのpidまたは登録名を渡すと、実行中のSV treeを辿って `node_spec()` を
-自動的に組み立てられる:
+- `resume/3`（または `start_link/1`）を使い捨てのプロセス（`Task.start/1`
+  など）から呼ぶと、ツリーのルートはそのプロセスにリンクされるので、
+  そのプロセスが終わるとツリーも止まる。`{:ok, pid} = SupTree.resume(...)` の
+  直後に `Process.unlink(pid)` すること。
+- `DynamicSupervisor` に動的に足した子は topology に含まれず、引き継がれない。
+  移った先でアプリがルートから展開し直す（決定 22）。
+- `Migratable` の `name` はコンパイル時に 1 つに決まるので、同じモジュールの
+  インスタンスを複数動かす用途には使えない。その場合は `name` を `start_link`
+  の引数で受け取り、`MigSVtree.Handoff.get_state/3` / `put_state/3` を直接
+  呼ぶ（`test/support/handoff_counter.ex` 参照）。
 
-```elixir
-topology = MigSVtree.SupTree.derive_topology(:afo)
-:ok = MigSVtree.SupTree.migrate_out(:afo, :afo, topology)
-```
+### 起動時に状態をリセットしたいとき
 
-静的な `:supervisor` ノード配下のworkerは、OTP標準の `:supervisor.get_childspec/2`
-(OTP 22+)で元の `child_spec` (`id`・`start: {module, fun, args}`・`restart` など)
-をそのまま復元できるため、ほぼ完全に自動化できる。ただし `:dynsupervisor` ノードは
-`{:dynsupervisor, name, []}` (子は常に空)として復元される — 上で述べた通り、
-動的に追加された子はそもそも `topology` の対象外という既存の制約をそのまま
-踏襲しているだけで、`derive_topology/1` が新たに追加する制約ではない。
-
-`MigSVtree.SupTree.start_link/1` で組み立てた木以外(手で `Supervisor.start_link/2`
-などを直接呼んで作った木)に対しては、DynamicSupervisorノードの判定に使う
-`$initial_call`の比較対象が既定で `MigSVtree.SupTree.Dynamic` に固定されているため、
-そのままでは正しく動作しない。第2引数 `dynamic_module` に比較対象のモジュール名を
-渡せば判定を差し替えられる:
-
-    topology = MigSVtree.SupTree.derive_topology(:afo, MyApp.MyDynamicSupervisor)
-
-独自のDynamicSupervisorベースのモジュールに`use DynSVhook`しておけば、`start_link`は
-生の`DynamicSupervisor.start_link`をそのまま呼ぶだけでよく、`derive_topology/2`の
-第2引数にはその(`use DynSVhook`した)モジュール名自身を渡せばよい。組み立てから
-`derive_topology/2`呼び出しまでの一連の動作例は`lib/migsvtree/dynsvtest.ex`
-(`DynSVtest.run/0`、`mix run -e "DynSVtest.run()"`で実行可能)を参照。
-
-`Migratable` は `name` を `use` 時にコンパイル時固定するため、同じモジュールの
-複数インスタンスを同時に動かす用途(例: DynamicSupervisor配下で同一worker
-モジュールをN個立てる)には対応していない。そのようなケースは、`name` を
-`start_link` の実行時引数として渡し `Handoff.get_state`/`put_state` を直接
-呼ぶ従来通りの書き方(`test/support/handoff_counter.ex`の
-`MigSVtree.Test.HandoffCounter`を参照)を使うこと。
-
-### 起動時に明示的にリセットしたい場合 (`start_link/2`)
-
-migrationによる再開ではなく、「今回の起動は明示的に初期状態からやり直したい」
-場合は `MigSVtree.SupTree.start_link/2` の `reset:` オプションが使える。
-`reset: %{name => initial_state}` を渡すと、`MigSVtree.Handoff.put_states/1`
-でそれぞれの初期値をZenoh側に書き込んでから木を起動する:
+`MigSVtree.SupTree.start_link(topology, reset: %{name => initial_state})` は、
+各ワーカーの状態を初期値で書いてからツリーを起動する。
 
 ```elixir
 reset = if mode == :a, do: %{afo: {0}, bar: {0}}, else: %{}
 MigSVtree.SupTree.start_link(topology, reset: reset)
 ```
 
-### 自己ハンドオフに注意(重要)
+### topology を実行中のツリーから組み立てる（BEAM のみ）
 
-`:afo`/`:bar`双方が常時 `await_handoff`/`resume` で待ち受け続ける対称的な
-実装(migrate_out/resume を交互に呼び合う運用)にする場合、送信側自身が
-`put_handoff`/`migrate_out` した内容を、送信側自身が(起動時からずっと待ち
-受けていた自分の subscribe で)拾ってしまう「自己ループバック」に注意する
-こと。`Handoff`の`await_*`が使うsubscribeは`allowed_origin: :remote`を指定
-しており、**同一Zenohセッションからのputは無視する**ようになっている
-(phototaxis2を2台の実機BEAMで検証した際に見つかった不具合への対応)。
+`MigSVtree.SupTree.derive_topology/1` に、`start_link/1` で組み立てたツリーの
+ルート（pid か登録名）を渡すと、topology を組み立て直す。
+`:dynsupervisor` は子が空のものとして返る。自前の DynamicSupervisor を
+認識させるには、`use DynSVhook` したうえで第 2 引数にそのモジュールを渡す
+（`lib/migsvtree/dynsvtest.ex`）。AtomVM では使えない（次の節）。
 
-これはsubscribe(push)経由の自己ループバックには効くが、**削除の結果整合性
-に起因する即時getフォールバック経由の再消費**までは防げない。`migrate_out`
-→ `resume` に成功した直後、間を置かず同じキーへ再度 `await_handoff` すると、
-まだ削除が反映されていない同じエントリを即時getで拾ってしまい、今組み立て
-たばかりのツリーを即座に止めてしまうことがある。呼び出し側で、成功直後
-すぐに次の待ち受けを開始せず、短い間隔(数百ms程度)を空けること。
+## ESP32（AtomVM）で使うとき
 
-さらに、`resume/2`(または`await_handoff/2` → `start_link/1`)を**使い捨ての
-プロセス(`Task.start/1`など)から呼ぶ場合は要注意**: `Supervisor.start_link`
-は呼び出し元プロセスを新しいsupervisorにリンクする。そのプロセスが
-`start_link`成功後すぐに終了すると、supervisorは「親」の消滅を検知して
-連鎖的に終了してしまう(`:normal`理由で、通常のsupervision treeとしては
-正しい挙動)。`{:ok, pid} = SupTree.resume(...)` の直後に `Process.unlink(pid)`
-すること。
+- **受け取れる値は 1 つ約 3.9 KB まで**（決定 23）。zenoh-pico の既定の
+  `Z_FRAG_MAX_SIZE`（4096）のため、これより大きい値は ESP32 に届かない
+  （エラーにもならず、届かないだけ）。ハンドオフにはモジュールが入るので、
+  ESP32 が受け取れるのは小さな GenServer 1 つ程度のツリーまで。
+  - BEAM から送るモジュールは `:beam_lib.strip/1` でデバッグ情報などを除いて
+    から送る。例えば 9.4 KB のワーカーが 1.9 KB になる。
+  - ハンドオフが 3,900 バイトを超えると、送る側が警告のログを出す（送ることは
+    やめない。相手が BEAM なら受け取れるため）。
+  - 各ワーカーの状態は別のキーなので、それぞれ約 3.9 KB まで。
+  - 大きな値を分けて送る仕組み（決定 21）は、まだ入っていない。
+- **topology は引数で渡す**。AtomVM には `:supervisor.get_childspec/2` や、
+  ほかのプロセスの辞書を読む手段が無いので、`derive_topology/1` は使えない
+  （決定 22）。
+- **`:dynsupervisor` は使えない**。AtomVM には `DynamicSupervisor` が無い。
+- AtomVM には `:code.purge/1` が無いので、モジュールのロードの前に purge
+  しない。
+- ESP32 では自分宛てのハンドオフをポーリング（既定 1000 ms ごとの get）で
+  待つ。そのため、zenoh-pico に修正を当てた AtomVM のファームウェアが要る
+  （bns の README の「Notes for ESP32」）。
+- ログは Erlang の `:logger` に出す。AtomVM では、アプリが起動時に
+  `:logger_manager` を起動しないとログは捨てられる。既定のレベルは `notice`
+  なので、`info` を見るにはレベルを下げる。
+- AtomVM の実機での動作は、まだ確かめていない。
 
-## セットアップ
+## 既知の制限
 
-```sh
-mix deps.get
-mix compile
-```
+送る側か受け取る側が途中で落ちた場合のための特別な仕組みは無い（決定 11）。
+次の場合、ツリーはどこでも動いていない状態になる。
+
+1. 送る側がツリーを止めてからハンドオフを送るまでの間に落ちた。
+2. 送る側がハンドオフを送った直後に落ち、それがまだ送信キューにあった。
+3. 受け取る側が「受け取った」印を書いてからツリーを起動するまでの間に
+   落ちた（送る側は成功したと判断する）。
+
+受け取る側が居ない・受け取らない場合は、送る前の生存確認か
+`{:error, :ack_timeout}` でわかる。
+
+**復旧のしかた**: 各ワーカーの状態は Storage に残っている（`put_state` は上書き
+するだけで消さない）。どちらかの BEAM で `MigSVtree.SupTree.start_link(topology)`
+を呼べば、各ワーカーが `init/1` で状態を読み直して続きから動く。どこで
+止まったかは、両方の BEAM のログ（`migsvtree:` で始まる）で追える。
 
 ## テスト
 
-`MigSVtree.SupTree` / `MigSVtree.SmallSV` / `MigSVtree.SmallDSV` は Zenoh 不要で、
-通常の `mix test` で実行される。
-
-`MigSVtree.Handoff` を使うテスト（`handoff_test.exs`、`sup_tree_handoff_test.exs`、
-および migtree の `test12`〜`test15` を移植した `migtree_scenarios_test.exs`）は
-実際に Zenoh ルーターへ接続するため `:zenoh` タグが付いており、デフォルトでは
-除外される。実行するには、まず付属の `zenohd_storage.json5` でルーターを
-起動しておく必要がある。
-
 ```sh
-zenohd -c zenohd_storage.json5
-```
-
-```sh
-# Zenoh 不要なテストのみ (デフォルト)
+export ZENOHEX_PICO_AUTO_GIT_CLONE=1
+mix deps.get
 mix test
-
-# Handoff のテストも含めて全て実行 (要 zenohd 起動)
-mix test --include zenoh
 ```
 
-`await_*`が`allowed_origin: :remote`を指定するようになったため(前述の
-「自己ハンドオフに注意」参照)、同一セッション(≒同一`MigSVtree.Handoff`)内で
-put側とawait側をTaskで分けて「別プロセスからのpush」をシミュレートする
-だけではsubscribeが発火しない。`test/support/remote_put.ex`の
-`MigSVtree.Test.RemotePut`が、独立したZenohセッションを開いて`Handoff`と
-同じワイヤーフォーマットでputする、本当に「別セッション」からのpushを
-テストするためのヘルパーを提供している。
+`zenohd` が `PATH` にあれば、テストは自分で zenohd を起動する
+（`127.0.0.1:17461`、設定は `test/support/zenohd_test.json5`）。ふだん使う
+7447 番や bns のテスト（17460）とはぶつからない。zenohd が無いと、Zenoh を
+使うテスト（`:zenoh` タグ）は飛ばされる。
+
+テストは 1 つの BEAM の中にセッション・bns・`MigSVtree.Handoff` の組を複数
+立てて、BEAM どうしのやり取りを試す（`test/support/node.ex`）。ZenohexPico の
+セッションを使う組とのやり取りも含む。
 
 ## トラブルシューティング
 
-### `zenohd` を誤って複数起動してしまった場合
+### put の直後の get が空になる
 
-`zenohd_storage.json5` は `tcp/0.0.0.0:7447` に固定で listen するため、同じ設定で
-`zenohd` をもう一つ起動しようとすると OS の TCP bind の性質上 `Address already
-in use` で失敗する（最初に起動していた方はそのまま無事に動き続ける）。ただし
-その失敗に気づかないまま操作してしまうと分かりにくいので、起動前に既存プロセス
-の有無を確認するとよい。
+Zenohex の `Zenohex.Session.get/4` は、put の直後にまれに
+`"channel is empty and closed"` を返す（[bug_reports/](bug_reports/) に最小の
+再現手順）。bns の `Bns.Zenoh.get/4` はこれを `{:ok, []}` にするので、
+`MigSVtree.Handoff.get_state/3` は空の答えでも数回やり直す。それでも読めない
+ときは既定値を返し、エラーのときは警告のログを出す（決定 20）。
 
-```sh
-pgrep -fl zenohd
-# または
-lsof -nP -iTCP:7447 -sTCP:LISTEN
-```
-
-`-c zenohd_storage.json5` を付け忘れて別設定（デフォルトの peer モード）で
-`zenohd` を起動してしまった場合は、ポートが衝突しないため両方起動したままに
-なり得る。`MigSVtree.ZenohConfig` はクライアント側を常に `tcp/127.0.0.1:7447`
-に固定接続しているため、実際に使われるのは `zenohd_storage.json5` で起動した
-方のみで、もう一方は無害な迷子プロセスになるが、気づいたら `kill` しておくこと。
-
-### `zenohd` を長時間動かし続けたテストが不安定になる場合
-
-`Handoff.put_state/2` は上書きするだけで古いエントリを削除しないため、同じ
-`zenohd` プロセスを再起動せずに何百回・何千回もテストを実行し続けると、
-in-memory storage 上のエントリが際限なく増え続ける。この状態が長く続くと、
-本来無関係なはずの別キーへの `get` が別のキーの値を返す・タイムアウトする、
-といった不安定な挙動が起きることを開発中に確認している。テストが原因不明に
-flaky になったら、まず `zenohd` を再起動して蓄積したストレージをクリアしてみること
-(in-memory volume なので再起動すれば消える)。
-
-### `Zenohex.Session.get/4` がputの直後に稀にエラーを返す
-
-`put` の直後に間を置かず `get` すると、`zenohex` のRust NIF実装側の既知の
-問題(クエリの返信チャンネルが1件も受信する前に切断されることがある)により、
-数%の確率で `{:error, "...channel is empty and closed"}` が返ることがある。
-最小再現手順は [`bug_reports/zenohex_session_get_channel_race.exs`](bug_reports/zenohex_session_get_channel_race.exs)
-を参照。`Handoff.get_state/2` はこの種のエラーを内部で自動リトライして吸収
-するようになっている(`get_state_with_retry/4`、`lib/migsvtree/handoff.ex`)。
-
-## Installation
-
-If [available in Hex](https://hex.pm/docs/publish), the package can be installed
-by adding `migsvtree` to your list of dependencies in `mix.exs`:
-
-```elixir
-def deps do
-  [
-    {:migsvtree, "~> 0.1.0"}
-  ]
-end
-```
-
-Documentation can be generated with [ExDoc](https://github.com/elixir-lang/ex_doc)
-and published on [HexDocs](https://hexdocs.pm). Once published, the docs can
-be found at <https://hexdocs.pm/migsvtree>.
+また、Zenoh の put は相手に届いたことを待たないので、ある BEAM が
+`put_state` した直後に別の BEAM が `get_state` すると、古い値が読めることが
+ある。ツリーの引き継ぎでは、送る側が状態を書いてからハンドオフを送るので
+起きにくいが、別のキーへの put どうしの順番は保証されていない。

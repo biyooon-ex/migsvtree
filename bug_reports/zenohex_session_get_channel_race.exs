@@ -19,7 +19,7 @@
 #
 #   1. Start a local zenohd router with the in-memory storage that ships
 #      alongside this script (listens on tcp/0.0.0.0:7448, separate from
-#      migsvtree's own zenohd_storage.json5 on 7447, so both can run at once):
+#      the usual zenohd on 7447, so both can run at once):
 #
 #          zenohd -c bug_reports/zenoh_storage.json5
 #

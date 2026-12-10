@@ -130,6 +130,33 @@ defmodule MigSVtree.HandoffTest do
       assert {:ok, %{term: :unblocked}} = Task.await(receiver)
     end
 
+    test "modules are sent stripped, with only the base name of the file", %{b: b} do
+      key = unique_name()
+      receiver = Task.async(fn -> Handoff.await_bundle(key, 5_000, b.handoff) end)
+      assert :ok = Handoff.send_bundle(b.buid, key, [MigSVtree.SmallSV], nil)
+      assert {:ok, %{modules: [sent]}} = Task.await(receiver)
+
+      {MigSVtree.SmallSV, raw, path} = :code.get_object_code(MigSVtree.SmallSV)
+      assert byte_size(sent.binary) < byte_size(raw)
+      assert {:ok, {MigSVtree.SmallSV, [{:debug_info, _}]}} = debug_info(raw)
+      assert {:error, :beam_lib, _} = debug_info(sent.binary)
+      assert sent.filename == :filename.basename(path)
+      assert sent.hash == :crypto.hash(:sha256, sent.binary)
+    end
+
+    test "a bundle too large for ZenohexPico is sent with a warning", %{b: b} do
+      key = unique_name()
+      receiver = Task.async(fn -> Handoff.await_bundle(key, 5_000, b.handoff) end)
+
+      log =
+        ExUnit.CaptureLog.capture_log(fn ->
+          assert :ok = Handoff.send_bundle(b.buid, key, [MigSVtree.Handoff], nil)
+        end)
+
+      assert {:ok, _} = Task.await(receiver)
+      assert log =~ "ZenohexPico cannot receive"
+    end
+
     test "send_bundle reports a module that is not loaded" do
       assert {:error, {NoSuchModule, :not_loaded}} =
                Handoff.send_bundle(
@@ -145,14 +172,18 @@ defmodule MigSVtree.HandoffTest do
     test "a Zenohex BEAM and a ZenohexPico BEAM hand bundles both ways", %{a: a, b: b} do
       pico = Node.start(:pico, zenoh: ZenohexPico, poll_interval_ms: 200)
 
-      # zenoh-pico cannot receive a message larger than Z_FRAG_MAX_SIZE (4096
-      # bytes by default), so the bundle to the ZenohexPico BEAM carries no
-      # module here. Sending a large one from it works (see below).
+      # zenoh-pico cannot receive a value larger than about 3,900 bytes
+      # (decision 23). One stripped worker module and a small topology fit.
       key = unique_name()
       receiver = Task.async(fn -> Handoff.await_bundle(key, 5_000, pico.handoff) end)
-      assert :ok = Handoff.send_bundle(pico.buid, key, [], :to_pico)
-      assert {:ok, %{term: :to_pico, from: from}} = Task.await(receiver)
+      topology = {:supervisor, :sv, [{:worker, MigSVtree.Test.HandoffCounter, [0]}]}
+
+      assert :ok =
+               Handoff.send_bundle(pico.buid, key, [MigSVtree.Test.HandoffCounter], topology)
+
+      assert {:ok, %{term: ^topology, from: from, modules: [module]}} = Task.await(receiver)
       assert from == a.buid
+      assert module.module == MigSVtree.Test.HandoffCounter
 
       key = unique_name()
       receiver = Task.async(fn -> Handoff.await_bundle(key, 5_000, b.handoff) end)
@@ -188,4 +219,6 @@ defmodule MigSVtree.HandoffTest do
   end
 
   defp unique_name, do: :"handoff_test_#{System.unique_integer([:positive])}"
+
+  defp debug_info(binary), do: :beam_lib.chunks(binary, [:debug_info])
 end

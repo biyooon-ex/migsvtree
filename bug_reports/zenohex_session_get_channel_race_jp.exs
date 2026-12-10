@@ -19,7 +19,7 @@
 #
 #   1. このスクリプトに同梱されたin-memoryストレージ付きのzenohdルーターを
 #      ローカルで起動する(tcp/0.0.0.0:7448で待ち受け。migsvtree自身の
-#      zenohd_storage.json5(7447)とは別ポートなので両方同時に起動できる):
+#      ふだん使う 7447 番の zenohd とは別ポートなので両方同時に起動できる):
 #
 #          zenohd -c bug_reports/zenoh_storage.json5
 #

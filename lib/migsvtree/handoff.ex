@@ -44,6 +44,13 @@ defmodule MigSVtree.Handoff do
   - `<prefix>/state/<name>` — the last state of a worker (last write wins).
   - `<prefix>/handoff/<destination buid>/<key>` — a tree sent to one BEAM.
     The receiver overwrites it with a consumed marker (decision 19).
+
+  ## Size
+
+  A BEAM sends modules with debug information and other optional chunks
+  removed (`:beam_lib.strip/1`). ZenohexPico cannot receive a value larger
+  than about 3,900 bytes, so a bundle larger than that is sent with a warning;
+  an ESP32 receiver will not see it (decision 23).
   """
 
   use GenServer
@@ -65,6 +72,9 @@ defmodule MigSVtree.Handoff do
   @watch_retry_ms 2_000
   # Room for the watch's first get and the put before the ack wait starts.
   @call_margin_ms 5_000
+  # ZenohexPico (zenoh-pico's Z_FRAG_MAX_SIZE = 4096) cannot receive a value
+  # much larger than this; the get returns nothing (decision 23).
+  @pico_value_limit 3_900
 
   @type server :: atom()
   @type bundle :: %{
@@ -259,6 +269,8 @@ defmodule MigSVtree.Handoff do
           modules: maps,
           term: term
         })
+
+      warn_if_large(key_expr, payload)
 
       case zput(state, key_expr, payload) do
         :ok ->
@@ -583,20 +595,47 @@ defmodule MigSVtree.Handoff do
     end
   end
 
+  defp warn_if_large(key_expr, payload) do
+    size = byte_size(payload)
+
+    if size > @pico_value_limit do
+      Log.warning(
+        ~c"migsvtree: the bundle on ~ts is ~p bytes; ZenohexPico cannot receive more than about ~p",
+        [key_expr, size, @pico_value_limit]
+      )
+    end
+
+    :ok
+  end
+
   defp object_code_map(module) do
     case :code.get_object_code(module) do
       {^module, binary, filename} ->
+        binary = strip(binary)
+
         {:ok,
          %{
            module: module,
            binary: binary,
-           filename: filename,
+           filename: :filename.basename(filename),
            version: apply(module, :__info__, [:md5]),
            hash: :crypto.hash(:sha256, binary)
          }}
 
       :error ->
         {:error, :not_loaded}
+    end
+  end
+
+  # AtomVM has no :beam_lib; its modules are already small (decision 23).
+  defp strip(binary) do
+    if :erlang.system_info(:machine) == ~c"ATOM" do
+      binary
+    else
+      case :beam_lib.strip(binary) do
+        {:ok, {_module, stripped}} -> stripped
+        _ -> binary
+      end
     end
   end
 end

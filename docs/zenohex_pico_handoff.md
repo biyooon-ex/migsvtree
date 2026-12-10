@@ -765,8 +765,16 @@ ESP32 での確認で bns の API が変わる可能性はあるが、楽観的�
   「channel is empty and closed」を `{:ok, []}` にするので、put の直後の
   `get_state` が空になることがあった。空の答えもやり直すようにした（決定 20 の
   やり直しを空の場合にも広げた）。
-- 残り: README、AtomVM で使えない関数の点検（exatomvm の `funcs.txt` との
-  突き合わせ）、上の 4 KB の問題、`derive_topology` の扱い（未決）。
+- 決定 23 を入れた: BEAM が送るモジュールは `:beam_lib.strip/1` をかける
+  （AtomVM では何もしない）。ファイル名は `:filename.basename/1` だけ送る。
+  ハンドオフが 3,900 バイトを超えたら警告のログを出す（送ることはやめない）。
+  ZenohexPico のテストは、HandoffCounter 1 つと小さなトポロジーを受け取る形に
+  変えた。strip とファイル名、警告のテストを足して 60 件が通る。
+- README を新しい API に合わせて書き直した（起動のしかた、`to:`、zenohd の
+  要件（決定 12）、ESP32 の制約（決定 22・23）、既知の制限と復旧（決定 11）、
+  テストのしかた）。決定 12 に合わせて、ルートの `zenohd_storage.json5`
+  （古い接頭辞のまま）は削除し、設定の例は README に載せた。
+- 残り: AtomVM で使えない関数の点検（exatomvm の `funcs.txt` との突き合わせ）。
 
 ### 2026-12-10 の終了時点の状況（再開用のまとめ）
 
