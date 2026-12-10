@@ -8,6 +8,10 @@ bns 3749969 の形のまま migsvtree 0.2.0 で使っている（`:session` の 
 
 今回の依頼は 1 点で、急ぎではない。migsvtree のテストでは、まだ起きていない。
 
+> 2026-12-11 追記: bns 05d0e79 で対応済み（bns の決定 34、回答は
+> `~/git/bns/docs/migsvtree_handoff_2.md`）。受け取りの記録は
+> [zenohex_pico_handoff.md](zenohex_pico_handoff.md) の「bns の変更の受け取り その 2」。
+
 ---
 
 ## 依頼: 生存確認の get が「誰も答えない」になったら、やり直す
@@ -15,7 +19,7 @@ bns 3749969 の形のまま migsvtree 0.2.0 で使っている（`:session` の 
 ### 何が起きうるか
 Zenohex 0.10.2 の `Zenohex.Session.get/4` は、put の直後などに、まれに
 （数 % ほど）`{:error, "...channel is empty and closed"}` を返す（migsvtree の
-`bug_reports/zenohex_session_get_channel_race.exs` に最小の再現手順がある）。
+`bug_reports/zenohex_session_get_channel_race.exs`、現 `zenohex_session_get_empty_reply_error.exs` に最小の再現手順がある）。
 返事が実際にはあるのに、受け取る前にチャネルが閉じてしまう。
 
 `Bns.Zenoh.get/4`（`lib/bns/zenoh.ex` の `normalize_get/1`）は、この文字列を

@@ -814,6 +814,53 @@ ESP32 での確認で bns の API が変わる可能性はあるが、楽観的�
 - 残り: ESP32 の実機での確認。分けて送る仕組み（決定 21）。zenohackput の
   Zenohex 0.10 への対応（別のリポジトリ）。
 
+### bns の変更の受け取り その 2（2026-12-11）
+
+依頼その 2（[bns_requests_handoff_2.md](bns_requests_handoff_2.md)）への
+bns 側の回答は `~/git/bns/docs/migsvtree_handoff_2.md`（bns の決定 34、
+bns 05d0e79）。mix.lock の bns を 05d0e79 に上げた。
+
+- bns は、生存確認の get（`@/*/router`）が空のとき 5 ms おきに 2 回まで
+  やり直す。名前のレコードの get は、`fresh: true` でもやり直さない。
+- 生存確認が 3 回とも空なら、bns の引く関数は `{:error, :no_router}` を返す
+  （`{:error, :not_found}` ではない）。migsvtree の `resolve_destination/1`
+  は前から `:not_found` だけを `{:no_such_destination, to}` にし、ほかの
+  エラーはそのまま返していた。その区別を説明（`@doc` と README）に書き、
+  `migrate_out/4` の警告のログも、「宛先が無い」と「引けなかった」を分けた。
+  migsvtree の側ではやり直さない（bns の中で 3 回やり直している。呼ぶ側が
+  少し待ってやり直してよい）。
+- 「channel is empty and closed」の原因は、返事を受け取り損ねる競合ではなく、
+  **put の直後の get がストレージへの書き込みより先に届いた**（その時点で
+  本当に値が無かった）ことだった。Zenohex は 0 件の答えをこのエラーで返す。
+  migsvtree でも確かめた（zenohd 1.10.2、Zenohex 0.10.2、Mac、各 1000 回）:
+  put の直後に `@/*/router` を get → 空 0 回。put の直後に同じキーを get →
+  エラー 39 回。put していないキーを get → 1000 回ともエラー。
+  `get_state/3` の空の答えのやり直し（5 ms、3 回）はこの対策として残し、
+  コメントと README の理由を書き換えた。
+- `bug_reports/zenoh_storage.json5` に読める adminspace を足した。
+  `bug_reports/` の再現手順は、0.10.2 での取り直しのあとに書き直した（下）。
+- 0.10.2 での取り直し（2026-12-11、zenohd 1.10.2、Elixir 1.20.1 / OTP 29、
+  macOS 27.2.1、`bug_reports/zenoh_storage.json5`）。キーは毎回新しくした:
+  - 新しいキーに put して直後に get: 500 回中 エラー 20 / 11 / 0 回（3 回
+    実行）。エラーは `session.rs:405: channel is empty and closed`。
+  - put と get の間に 5 ms: 300 回中 0 回（3 回とも）。
+  - 値のあるキーに上書きして直後に get: エラー 0 回。ただし 500 回中 22 / 29 回
+    は**上書き前の古い値**が返った。
+  - put の直後に `@/*/router` を get: 500 回中 0 回（3 回とも）。
+  - put していないキーを get: 200 回とも エラー。
+  - 新しいキーのエラーと上書きの古い値は同じくらいの割合で起きるので、
+    どちらも「ストレージへの書き込みが get に追いついていない」で説明できる。
+  - 再現スクリプトは同じ zenohd に対して 2 回目以降を走らせると、前の回の値が
+    残っているため 0 回になる。キーを毎回変える必要がある。
+  - どのストレージにも当たらないキー式への get も、同じエラーになる。
+  - これを受けて、`bug_reports/` の再現手順を
+    `zenohex_session_get_empty_reply_error{,_jp}.exs` に書き直した（旧
+    `zenohex_session_get_channel_race{,_jp}.exs` は削除）。中身は「問い合わせが
+    0 件の答えで終わると `{:ok, []}` ではなくエラーを返す。チャネルが閉じた
+    ときは空でも `{:ok, replies}` を返してほしい（時間切れは今のままでよい）」。
+    競合に見えた理由も書き、毎回新しいキーを使う。zenohex への報告はまだ
+    出していない。
+
 ### 2026-12-10 の終了時点の状況（再開用のまとめ）
 
 - **決まったこと**: 上の決定 1〜10。上の「まだ決まっていない論点」のうち、

@@ -126,6 +126,11 @@ defmodule MigSVtree.SupTree do
 
   宛先が見つからなければ `{:error, {:no_such_destination, to}}`。自分自身は
   宛先にできない(`{:error, :destination_is_self}`)。
+
+  bns で引くこと自体に失敗したときは、bns の理由をそのまま返す。たとえば
+  `{:error, :no_router}`(ルーターが答えず、宛先が生きているか判断できない。
+  bns の中で数回やり直したあと)や `{:error, :not_started}`。これは「宛先が
+  無い」とは区別する。呼ぶ側は少し待ってやり直してよい。
   """
   @spec resolve_destination(keyword()) :: {:ok, binary()} | {:error, term()}
   def resolve_destination(opts) do
@@ -170,6 +175,13 @@ defmodule MigSVtree.SupTree do
       other -> other
     end
   end
+
+  # Bns.Lookup の失敗(:no_router など)は「宛先が無い」ではなく、引けなかった。
+  defp destination_failure({:no_such_destination, _}), do: ~c"no such destination"
+  defp destination_failure(:no_destination), do: ~c"no destination"
+  defp destination_failure({:ambiguous, _}), do: ~c"ambiguous destination"
+  defp destination_failure(:destination_is_self), do: ~c"the destination is this BEAM"
+  defp destination_failure(_), do: ~c"cannot look up the destination"
 
   @doc """
   `put_handoff/3` で自分宛てに送られたツリーを受け取る。
@@ -249,8 +261,9 @@ defmodule MigSVtree.SupTree do
         end
 
       {:error, reason} = error ->
-        MigSVtree.Log.warning(~c"migsvtree: ~p not migrated: no destination (~p)", [
+        MigSVtree.Log.warning(~c"migsvtree: ~p not migrated: ~ts (~p)", [
           sv_name,
+          destination_failure(reason),
           reason
         ])
 

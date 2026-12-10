@@ -153,6 +153,10 @@ topology = {:supervisor, :afo, [{:worker, MyWorker.child_spec(0)}]}
 | buid（UUID の形。大文字でもよい） | その buid の BEAM（blid を名乗っているものに限る） |
 | 省略 | 自分以外に名前を持つ BEAM がちょうど 1 つならそれ。0 個なら `{:error, :no_destination}`、2 個以上なら `{:error, {:ambiguous, blids}}` |
 
+宛先が見つからなければ `{:error, {:no_such_destination, to}}`。bns で引くこと
+自体に失敗したとき（ルーターが答えない `{:error, :no_router}` など）は、bns の
+理由をそのまま返す。こちらは「宛先が無い」ではないので、少し待ってやり直してよい。
+
 両方のノードが同じコードで動き、生きている方が送り手になるような 1 対 1 の
 構成では、`to:` を省けば両方を同じ設定のままにできる。
 
@@ -297,11 +301,17 @@ mix test
 
 ### put の直後の get が空になる
 
-Zenohex の `Zenohex.Session.get/4` は、put の直後にまれに
-`"channel is empty and closed"` を返す（[bug_reports/](bug_reports/) に最小の
-再現手順）。bns の `Bns.Zenoh.get/4` はこれを `{:ok, []}` にするので、
-`MigSVtree.Handoff.get_state/3` は空の答えでも数回やり直す。それでも読めない
-ときは既定値を返し、エラーのときは警告のログを出す（決定 20）。
+put したキーをすぐ get すると、数 % の割合で空の答えになる。put はルーターを
+通ってストレージのプラグインに渡され、書き込みは非同期に行われるので、put が
+`:ok` を返しても、直後の get の時点ではまだストレージに無いことがある（数 ms で
+入る）。Zenohex の `Zenohex.Session.get/4` は、答えが 0 件のときに
+`"channel is empty and closed"` のエラーを返し、bns の `Bns.Zenoh.get/4` は
+これを `{:ok, []}` にする。`MigSVtree.Handoff.get_state/3` は空の答えでも
+5 ms おきに数回やり直す。それでも読めないときは既定値を返し、エラーのときは
+警告のログを出す（決定 20）。
+
+ルーターへの get（`@/*/router`）は put の直後でも空にならない（1000 回で 0 回）
+ので、返事を受け取り損ねる競合ではない。
 
 また、Zenoh の put は相手に届いたことを待たないので、ある BEAM が
 `put_state` した直後に別の BEAM が `get_state` すると、古い値が読めることが

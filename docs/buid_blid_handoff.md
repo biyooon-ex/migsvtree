@@ -95,7 +95,7 @@ migsvtree は、稼働中の Supervisor ツリーを丸ごと別の BEAM に移�
   する二段構えにする）。
 - `Zenohex.Session.get/4` は put 直後に間を置かず呼ぶと、まれに
   `{:error, "...channel is empty and closed"}` を返す（migsvtree の
-  `bug_reports/zenohex_session_get_channel_race.exs`）。短い間隔で再試行
+  `bug_reports/zenohex_session_get_channel_race.exs`、現 `zenohex_session_get_empty_reply_error.exs`）。短い間隔で再試行
   すれば回避できる。
 - 消えないエントリが際限なく増えると、長時間動かした zenohd の
   in-memory Storage が不安定になった記録がある。キーは上書きで済む形に

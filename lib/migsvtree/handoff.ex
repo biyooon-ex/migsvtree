@@ -499,10 +499,11 @@ defmodule MigSVtree.Handoff do
     case Bns.Zenoh.get(state.impl, state.session, state_key(name), @get_timeout_ms) do
       {:ok, samples} ->
         case latest(samples) do
-          # Bns.Zenoh.get/4 reports Zenohex's "channel is empty and closed",
-          # which a get right after a put sometimes gives, as no values. So an
-          # empty answer is retried too: a few short retries for a name that
-          # was never put.
+          # A get right after a put (by this BEAM or another) may reach the
+          # storage before the storage plugin has written the value, and get
+          # no values (Zenohex reports that as "channel is empty and closed",
+          # which Bns.Zenoh.get/4 turns into []). The write lands within a
+          # few ms, so an empty answer is retried a few times.
           nil when retries_left > 0 ->
             Process.sleep(@get_state_retry_interval_ms)
             get_state_with_retry(state, name, default, retries_left - 1)

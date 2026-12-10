@@ -474,7 +474,7 @@ dogfoodingしながら拡張する方針になった(計画全文は
    空ける」という副作用がなくなったことで、この問題を踏みやすくなったと
    考えられる。`native/zenohex_nif/src/session.rs:371`のソースを確認し、
    原因箇所を特定した。最小再現手順を
-   [`bug_reports/zenohex_session_get_channel_race.exs`](../bug_reports/zenohex_session_get_channel_race.exs)
+   [`bug_reports/zenohex_session_get_empty_reply_error.exs`](../bug_reports/zenohex_session_get_empty_reply_error.exs)（旧 `zenohex_session_get_channel_race.exs`）
    としてリポジトリに残した(zenohexへのissue/PR用の資料)。
    - 対応: `Handoff.get_state/2`に、getが`{:error, _}`を返した場合に限り
      短い間隔(5ms)を空けて最大3回まで自動リトライする仕組み
@@ -500,7 +500,7 @@ dogfoodingしながら拡張する方針になった(計画全文は
   を80シード以上連続実行し全件パス(それ以前の、`zenohd`を再起動せず
   何時間も動かし続けた状態での実行では、上記2.の理由により再現性のある
   失敗が見られた)。
-- `bug_reports/zenohex_session_get_channel_race.exs`を専用の`zenohd`
+- `bug_reports/zenohex_session_get_channel_race.exs`（現 `zenohex_session_get_empty_reply_error.exs`）を専用の`zenohd`
   (`bug_reports/zenoh_storage.json5`、ポート7448)に対して実行し、
   put直後に間を置かないgetで約3〜7%がエラーになること、5msの間隔を
   空けると0%になることを確認した。
