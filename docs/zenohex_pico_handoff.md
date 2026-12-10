@@ -335,6 +335,279 @@ subscriber を先に declare してから get し、重複は `handoff_id` で�
    できない。区別には生存確認が要る（ESP32 に Liveliness が無いので、
    定期的な生存信号の put で代替する案）。R4 とは独立の論点。
 
+## bns を前提にした見直し（2026-12-10）
+
+buid / blid は別ライブラリ **bns**（BEAM Name System、`~/git/bns`、GitHub
+`biyooon-ex/bns`）として実装され、ESP32（CoreS3）・Nerves（BBG）・Mac で
+動作が確認された。使い方は bns の `README.md`、設計の経緯は
+`docs/design_notes.md`（決定事項 1〜29）にある。migsvtree は bns を依存として
+使う前提で設計を見直す。上の「ノードの識別」節や `docs/buid_blid_handoff.md`
+の登録手順・生存確認の案は、bns の設計に置き換わった（生存確認はセッションの
+ZID がルーターの `@/*/router` に載っているかで判定、名前の取り合いは先に
+名乗ったほうが勝つ、`{:ambiguous, _}` は無い、など）。
+
+### 決定事項
+
+1. **Zenoh のセッションは、常にアプリケーションの先頭でユーザーが開く。
+   migsvtree はその ref を受け取って動く**（2026-12-10、ユーザー決定）。
+   bns（決定 17、26）と同じ形にそろえる。
+   - `MigSVtree.Handoff` は `init/1` で自分のセッションを開くのをやめ、
+     `start_link(session: ...)` のように ref を受け取る（具体的な形は未定。
+     bns と同じく、セッションを開いたプロセスから起動してリンクする形が
+     候補）。AtomVM では 1 つの BEAM にセッションは 1 本なので、bns と
+     migsvtree は同じセッションを共有する。
+   - 影響: 接続できないときの再接続（コミット 88ba7d3）と
+     `MigSVtree.ZenohConfig`（client モードの設定、`router_endpoint`）は、
+     セッションを開くアプリ側の責任に移る。migsvtree に残すか（アプリ向けの
+     補助として）、消すかは未定。テストにはセッションを開く補助が要る。
+2. **Zenohex は 0.10 系に合わせる**（2026-12-10、ユーザー決定）。bns の README
+   は `{:zenohex, "~> 0.10"}` を勧めており、migsvtree の `~> 0.9.0` のままでは
+   同じアプリで両方を使えないため。
+   - 影響: migsvtree の依存 zenohackput（`kikuyuta/zenohackput`）も
+     `{:zenohex, "~> 0.9.0"}` なので、あわせて上げる必要がある。
+   - 0.10 で振る舞いが変わった点の確認が要る。bns の確認では、該当が無い
+     get は `{:error, "native/zenohex_nif/src/session.rs:405: channel is
+     empty and closed"}` になる（0.9.0 では 371 行目、文字列は同じ）。
+
+3. **Zenoh セッションの管理は migsvtree の責任にしない。セッションはアプリの
+   Supervisor の中で先に立ち上げ、Zenoh がおかしくなったら後続のプロセスも
+   合わせて立ち上げ直す構成にする。セッションが閉じたら、migsvtree はエラーを
+   返すままでよい**（2026-12-10、ユーザー決定）。Nerves の Application や
+   AtomVM の `start/0` の通常の使い方に合わせる。
+   - migsvtree はセッションを開かない・閉じない・開き直さない。セッションが
+     切れたときの put / get のエラーは呼び出し元に返し、Handoff 自体は落ちない
+     （今の `put_state` の `:ok = Zenohex.Session.put(...)` のような、成功しか
+     想定しない書き方は直す）。`detach` のような仕組みは作らない。
+   - `MigSVtree.ZenohConfig` と再接続の処理（88ba7d3）はライブラリから外す
+     方向（テスト用の補助と README の例に移す）。
+   - **AtomVM の制約（Claude が確認）**: AtomVM の `supervisor`
+     （`~/git/atomvm/AtomVM/libs/estdlib/src/supervisor.erl`）が対応している
+     のは `one_for_one` と `one_for_all` だけで、`rest_for_one` が無い。
+     「セッションの後続をまとめて立ち上げ直す」は、セッションを持つプロセスを
+     先頭にした `one_for_all` の部分木で表すと、BEAM と AtomVM の両方で同じ
+     構成にできる（下記の未決の点）。
+   - **AtomVM には `DynamicSupervisor` も無い**（exavmlib に無い。Claude が
+     確認）。migsvtree の `{:dynsupervisor, ...}` を含む topology は ESP32 では
+     動かない。
+
+4. **受け取り方は混在のまま: Zenohex のノードは subscribe、ZenohexPico の
+   ノードはポーリング**（2026-12-10、ユーザー決定。全ノードをポーリングに
+   統一する案は採らない）。zenohex_pico の subscribe は、AtomVM の下の RTOS が
+   多様で並行動作を汎用的に書けないため、相当先まで実装の見込みが無い。
+   ポーリングの設定（論点 3 の確定事項）は ZenohexPico のノードにだけ効く。
+5. **Zenohex / ZenohexPico の違いの吸収には bns の `Bns.Zenoh` を使う**
+   （2026-12-10、ユーザー決定）。migsvtree は同じ層を自前では持たない。
+   - bns 側に、`Bns.Zenoh` を公開の API として扱う（README に載せ、互換性を
+     保つ）よう依頼する必要がある。
+   - `Bns.Zenoh` には subscribe が無い（bns 自身は通知を使わないため。bns の
+     決定 20）。Zenohex のノードの subscribe をどこで扱うかは下の未決の点。
+6. **zenohackput（`ZenohAckPut`）の扱いは改めて議論する**（2026-12-10、
+   ユーザー判断）。`put_term`、`put_modules_and_term` が使っており、中で
+   Zenohex を直接呼ぶので ESP32 では動かない。また `{:zenohex, "~> 0.9.0"}`
+   に固定されており、決定 2（Zenohex 0.10）とぶつかる。
+
+7. **Zenohex の subscribe と ZenohexPico のポーリングは、`Bns.Zenoh` に足す
+   `watch` / `unwatch` で同じ API にまとめる**（2026-12-10、ユーザー決定。
+   下の「Zenohex の subscribe をどこで扱うか」の案 b を、意味を定義し直して採用）。
+   - **定義**: `watch(impl, session, key_expr, pid, opts)` は、そのキー式に
+     当たる Storage の**今の値を一度知らせ、その後は変化（新しい値）を知らせる**。
+     同じ値を二度は知らせない。間隔のうちの途中の値は抜けることがある。
+     subscribe（宣言後の put の出来事が全部届く）とは意味が違うので、名前は
+     `subscribe` にしない（bns の決定 20 で「あとで足す候補」とされていた
+     `watch`）。
+   - **Zenohex の実装**: 先に subscribe してから get し、今の値を知らせる。その
+     後は subscriber に届いたものを知らせる。get と subscribe の両方で拾った
+     ものは重複として捨てる（Handoff の「get してから subscribe する」すき間の
+     不具合も層の中で解消される）。
+   - **ZenohexPico の実装**: ポーリング役のプロセスが間隔ごとに get し、キー
+     ごとに前回のタイムスタンプを覚えて、新しいもの・変わったものだけを知らせる。
+   - **メッセージ**: 両方で `{:zenoh_watch, ref, %{key_expr: k, payload: p,
+     timestamp: t}}` に揃える。Zenohex では subscriber が `%Zenohex.Sample{}` を
+     直接送ってくるので、中継のプロセスを挟んで変換する。
+   - `unwatch(ref)` で止める。呼び出し元のプロセスが落ちたら自動で止まる。
+   - ポーリングの間隔と get のタイムアウトは `opts` で渡す（既定は論点 3 の
+     確定事項どおり 100ms）。Zenohex では無視する。
+   - **未確認**: subscriber に届く Sample にタイムスタンプが付くか（bns の
+     design_notes には pub/sub の例で `timestamp: nil` だった記録がある）。
+     付かなければ、Zenohex 側の重複はキーと中身の一致で判定する。
+   - **置き場所**: 当面は bns の `Bns.Zenoh` に置く。3 つ目の利用者が出たら
+     `Bns.Zenoh` ごと別ライブラリに切り出す。
+   - **migsvtree への効果**: Handoff の待ち受けは、自分宛てのキー
+     （`<種別>/<自分の buid>/**`）を BEAM ごとに 1 回 `watch` するだけになり、
+     Zenohex か ZenohexPico かで分岐しない。`handoff_id` と消費済みマーカー
+     （案 B）の判断は migsvtree に残る。
+   - bns 側への依頼（`Bns.Zenoh` の公開と `watch` / `unwatch` の追加）は bns の
+     リポジトリで行う。
+
+8. **zenohackput の扱い（決定 6 の結論）**（2026-12-10、ユーザー決定）:
+   - **確認は必要**。`migrate_out` が返った時点でハンドオフが失われないことを
+     保証したい（送信側が put の直後に落ちると、ツリーがどこにも存在しなく
+     なるため）。
+   - **確認は「受け取り側が受け取った」ことで行う**（エンドツーエンドの確認）。
+     受け取り側が宛先のキーに書く消費済みマーカー（案 B）を、送信側が待つ。
+     Storage に反映されたかを大きな値の読み返しで確かめる方式（今の
+     zenohackput）は採らない。
+   - **確認できなかったら、`migrate_out` はエラーを返して終わる**
+     （2026-12-10、ユーザー決定。当初は送信側が自分でツリーを立ち上げ直す
+     ロールバックとしたが、遅れて受け取った受け取り側との二重起動を防ぐ
+     ために「先に書いたほうが勝つ」手順が要り、複雑になりすぎるため変更）。
+     - このエラーは「移行しなかった」ではなく「受け取ったことを確かめられ
+       なかった」の意味。遅れて受け取り側が受け取れば、ツリーはそちらで
+       動く。送信側はハンドオフを取り消さない（残しておけば、遅れても
+       ツリーが失われずに済む）。
+     - エラーのあとツリーをどうするか（自分で立ち上げ直すなど）はアプリの
+       判断。立ち上げ直すなら二重起動の危険はアプリが負う。
+     - 消費済みマーカーは案 B のまま（claim / cancel の仕組みは作らない）。
+   - **確認を待つ時間は既定 5 秒、`migrate_out(..., ack_timeout: ms)` で変え
+     られる**（2026-12-10、ユーザー決定）。受け取り側が ESP32 でも、ポーリング
+     で気づくまで最大 100ms、マーカーを書くまでの get と put を合わせて 1 秒
+     以内の見込み。
+   - **受け取り側は、ハンドオフを読んだらモジュールのロードとツリーの起動の
+     前に消費済みマーカーを書く**（2026-12-10、ユーザー決定）。ESP32 での
+     ロードの時間が送信側の待ち時間に響かないようにするため。マーカーを
+     書いてから起動するまでの間に受け取り側が落ちると、送信側には成功と
+     伝わったのにツリーがどこにも無い状態になりうる。これは論点 4（片方が
+     途中で居なくなる場合）と同じ種類の問題として扱う。
+   - **待ち方は `Bns.Zenoh.watch`**（ESP32 ではポーリング、Zenohex では
+     subscribe）。
+   - **migsvtree は zenohackput への依存をやめる**。`put_term` と
+     `put_modules_and_term` は普通の put（`Bns.Zenoh.put/4`）にする。
+   - **zenohackput 自体は Zenohex 0.10 に対応させたうえで、必要になるまで
+     手を入れない**。
+
+9. **`migrate_out` の `to:` には blid と buid のどちらも書ける。どちらを書いた
+   かは明示しない**（2026-12-10、ユーザー決定）。
+   - 今の bns の規則では、buid（UUID の小文字・ハイフン付き 36 文字）と同じ
+     文字列を blid として名乗れてしまい、判定できない。そこで **bns が UUID の
+     形（8-4-4-4-12 の 16 進とハイフン）の blid を拒む**規則を足してもらう
+     （bns の決定 7 への追加。bns のリポジトリで行う）。これにより「UUID の形
+     なら buid、それ以外は blid」で必ず判定できる。
+   - 大文字の UUID が渡されたら小文字に揃えてから判定する。AtomVM には
+     `Regex` が無いので、判定はバイナリのパターンマッチで書く。
+   - **buid を直接書いたときも、送る前に宛先の生存を確かめる。宛先は blid を
+     名乗っている BEAM に限る**（2026-12-10、ユーザー決定。案 (i)）。
+     `Bns.blid_of(buid, fresh: true)` で見つからなければ、ツリーを止めずに
+     エラーを返す。blid を名乗っていない（`:lookup_only` の）BEAM には送れない。
+   - **将来の選択肢として残す: 案 (ii) 生存確認をせずに送る**。確認は決定 8 の
+     マーカー待ち（既定 5 秒）に任せる。名前の無い BEAM にも送れるようになる
+     代わりに、相手が居ないとツリーを止めたあとでエラーになる（ハンドオフは
+     残るのでツリーは失われない）。名前を名乗らない BEAM へ移したい場面が
+     出てきたら、(ii) をオプション（例: `migrate_out(..., check: false)`）と
+     して足すことを検討する。
+
+10. **`to:` を省いた呼び出し（宛先なし）も使えるようにする**（2026-12-10、
+    ユーザー決定）。
+    - **将来の選択肢として残す: `to:` を必須にする**。宛先なしでは R4（排他）
+      を守れず、受け取り方の経路も 2 つになるため。宛先なしを使う場面が無く
+      なったら、必須にすることを検討する。
+    - 宛先なしの意味（Claude の解釈、未確認）: 特定の宛先を持たないキー
+      （例: buid の位置に UUID の形でない予約語を置いた `<種別>/any/<key>`）に
+      put し、待ち受けている BEAM のどれかが受け取る。受け取りの一回性は
+      案 B の消費済みマーカーで守るが、複数の BEAM が同時に受け取ることは
+      防げない（R4 は保証しない）。宛先が無いので送る前の生存確認はできず、
+      確認は決定 8 のマーカー待ちだけになる。受け取り側は自分宛てのキーと
+      宛先なしのキーの両方を待つので、ESP32 のポーリングは 1 回につき get が
+      2 回になる。
+    - 設定に既定の宛先（`peer`）を持たせて、`to:` を省いたらそれを使う、と
+      いう別の解釈もありうる（セッションと同じく設定はアプリ側に持たせる方針
+      とは合わない）。
+
+### 2026-12-10 の終了時点の状況（再開用のまとめ）
+
+- **決まったこと**: 上の決定 1〜10。上の「まだ決まっていない論点」のうち、
+  1（転送方式の抽象化）は決定 3〜5・7 で、3（ポーリング間隔）は論点 3 の
+  確定事項で決着。2（宛先の指定と API）は決定 9・10 でほぼ決着。
+- **次に確認すること**: 決定 10 の「宛先なし」の意味。Claude の解釈（誰宛て
+  でもないキーに送り、待っている BEAM のどれかが受け取る。R4 なし）と、別の
+  解釈（設定の既定の宛先 `peer` を使う）のどちらか。
+- **残っている論点**: 論点 4（片方が途中で居なくなる場合。送信側が
+  `migrate_out` の途中で落ちる場合と、受け取り側がマーカーを書いてから起動
+  するまでに落ちる場合。bns の生存確認をどう使うか）。下の「見直しで出てきた
+  点」のうち、キーの接頭辞に版を入れるか、zenohd の設定の統合、ESP32 で
+  `:code.get_object_code/1` が動くかの確認。
+- **bns のリポジトリに渡す依頼（文面は作成済み、未送付の可能性あり）**:
+  (1) `:session` と `:zid` に ref / 値と `{M, F, A}` の両方を受け付ける
+  （決定 3 の続き）、(2) `Bns.Zenoh` を公開の API にし `watch` / `unwatch` を
+  足す（決定 5・7）、(3) UUID の形の blid を拒む（決定 9）。
+- **migsvtree 以外の作業**: zenohackput を Zenohex 0.10 に対応させる
+  （決定 8）。
+- まだ実装には着手していない。
+
+### 見直しで出てきた点（未決）
+
+- **セッションを持つ構成の具体形**（決定 3 の続き。2026-12-10 にこの構成と、Handoff へは `{M, F, A}` でセッションを渡す形で確定。ユーザー決定。**migsvtree と bns のどちらも、`:session` に ref と `{M, F, A}` の両方を受け付ける形に揃える**。bns の `:zid` も値と `{M, F, A}` の両方を受け付ける。bns 側の変更は bns のリポジトリで行う）:
+  ```elixir
+  # アプリの最上位（one_for_one）
+  children = [
+    MyApp.Drivers,                  # LED など。Zenoh と無関係なものは外に置く
+    %{id: MyApp.ZenohTree, type: :supervisor,
+      start: {Supervisor, :start_link, [[
+        MyApp.ZenohSession,         # セッションを開いて持つ（アプリのコード）
+        {MigSVtree.Handoff, session: {MyApp.ZenohSession, :session, []}},
+        {MyApp.BnsStarter, ...},
+        MyApp.Migrator
+      ], [strategy: :one_for_all]]}}
+  ]
+  ```
+  - Handoff へのセッションの渡し方: 子の指定は起動前に固定されるので ref を
+    直接書けない（bns の決定 26 と同じ理由）。`{M, F, A}` を渡し、Handoff が
+    `init/1` で呼んで ref を得る形が、普通の子として監視木に置けて素直。bns に
+    同じ形を提案するかも検討。
+  - Zenoh がおかしくなったことを誰が検知するか: Zenohex にはセッションが
+    切れたことの通知が無いので、セッションを持つプロセス（アプリ）が定期的に
+    確かめて（例: `Bns.status/0` が `:disconnected`、`@/*/router` の get）、
+    おかしければ落ちる必要がある。migsvtree はエラーを返すだけ。
+  - 起動時に zenohd に届かない場合: セッションを持つプロセスがすぐ落ちると、
+    部分木の再起動が上限を超えてアプリ全体が止まる（88ba7d3 で直した問題の
+    再発）。Zenoh と無関係な子は部分木の外に置き、セッションを持つプロセスは
+    `init` で落ちずに間隔を空けて開き直す（アプリ側の書き方として README で
+    示す）。
+  - この構成なら Handoff は常にセッションを持った状態で起動するので、今の
+    「セッションなし」の分岐（`%{session: nil}` の各節、開き直しの処理）は
+    消せる。
+- **Zenohex の subscribe をどこで扱うか**（決定 4・5 の続き。→ 決定 7 で案 b を `watch` として採用し決着）:
+  - 案 a: migsvtree が、Zenohex のときだけ `Zenohex.Session.declare_subscriber/4`
+    と `Zenohex.Subscriber.undeclare/1` を直接呼ぶ。put / get は `Bns.Zenoh`。
+    bns の変更は「`Bns.Zenoh` の公開」だけで済む。subscribe は bns に無い機能
+    なので、重複にはならない。
+  - 案 b: bns に `Bns.Zenoh.subscribe` / `unsubscribe` を足してもらう
+    （ZenohexPico では `{:error, :unsupported}`）。Zenoh の呼び出しが全部 1 つの
+    層を通る。bns 自身は使わない関数を持つことになる。
+  - どちらでも、届いたメッセージは構造体の名前ではなくフィールド
+    （`%{kind: :put, key_expr: k}` のような map のパターン）で受ければ、
+    構造体の違いに依存しない。
+  - どちらを使うかは `zenoh:` オプション（既定は `Bns.Zenoh.default_impl/0`）
+    で決まり、`Zenohex` なら subscribe、`ZenohexPico` ならポーリングにする。
+- **送る前に宛先の生存を確かめる**: `migrate_out(..., to: blid)` は
+  `Supervisor.stop` の前に `Bns.buid_of(blid, fresh: true)` で宛先を解決し、
+  見つからなければツリーを止めずにエラーを返す。「受け取り側が必ず居る」
+  前提を仕組みで確かめられる。
+- **送信元の生存確認（論点 4）**: 受け取り側は
+  `Bns.blid_of(送信元の buid, fresh: true)` で確かめられる。ただし送信元が
+  blid を名乗っている場合だけ（`:lookup_only` の BEAM にはレコードが無い）。
+  「移行に参加する BEAM は必ず blid を名乗る」と決めるか、bns に
+  `alive?(buid)` のような関数を頼むか。
+- **Zenohex / ZenohexPico の吸収**: bns の `Bns.Zenoh`（put、get、delete、
+  ZID。該当なしの get を `{:ok, []}` にそろえる）を使えば、migsvtree が自前で
+  書くのは Zenohex の subscriber と ESP32 のポーリングだけになる。ただし
+  `Bns.Zenoh` は README に載っていない内部モジュールなので、公開扱いにして
+  よいかを bns 側で決める必要がある。
+- **キーの接頭辞に版を入れる**: bns は `bns/v1/...`。migsvtree の
+  `Elixir.MigSVtree.Handoff/...` は版を持たずモジュール名に依存している。
+  機器ごとに migsvtree の版がずれる場面を考え、`migsvtree/v1/...` のような
+  形に変えるか。
+- **zenohd の設定**: `bns/**` の Storage、読み取り可の `adminspace`、
+  migsvtree の Storage をまとめた設定に `zenohd_storage.json5` を更新する。
+- **ESP32 の前提**: 修正を当てた zenoh-pico のファームウェアが必須
+  （修正前は get のたびに約 10 秒後にセッションを切られ、100ms ごとの
+  ポーリングが成り立たない。bns の README「Notes for ESP32」）。AtomVM では
+  `String`、`Regex`、`Enum` の多くの関数などが使えない（bns の
+  design_notes 7.1、7.3）。送信側で使う `:code.get_object_code/1` が AtomVM で
+  動くかは未確認。
+- **1 台で BEAM を 2 つ動かす試験**（phototaxis2 の Phase B など）では、bns に
+  `instance:` を渡さないと同じ buid になり `{:conflict, :duplicate_buid}` に
+  なる。
+
 ## このメモのスコープ外（意図的に先送り）
 
 - `atomvm_phototaxis` の `Phototaxis.Zenoh`（使い捨ての接続確認コード）

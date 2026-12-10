@@ -1,5 +1,11 @@
 # buid / blid（BEAM の識別と名前解決）ライブラリの引き継ぎメモ
 
+> **2026-12-10 追記**: このライブラリは **bns**（`~/git/bns`、GitHub
+> `biyooon-ex/bns`）として実装された。設計はこの文書から大きく変わっている
+> （生存確認、名前の取り合いの規則、キーの形、API など）。最新は bns の
+> `README.md` と `docs/design_notes.md` を参照。この文書は bns の出発点と
+> して書いた時点の記録として残す。
+
 migsvtree の ESP32（AtomVM）対応を検討する中で、各 BEAM を識別する仕組み
 （buid / blid の登録と検索）が必要になった。DNS の IP アドレスとホスト名に
 あたる独立した機能なので、**migsvtree から切り出して別リポジトリの別
