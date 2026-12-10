@@ -38,21 +38,24 @@ defmodule MigSVtree.SupTree do
   @doc """
   `start_link/1` に加えて、木を組み立てる前に `MigSVtree.Handoff` へ初期状態を
   seedしたい場合のためのバリエーション。`opts` に `reset: %{name =>
-  initial_state}` を渡すと、`MigSVtree.Handoff.put_states/1` でそれぞれの
+  initial_state}` を渡すと、`MigSVtree.Handoff.put_states/2` でそれぞれの
   初期値をZenoh側に書き込んでから `start_link/1` を呼ぶ。
 
-  migrationによる再開(`resume/2`)と違い、「今回の起動は明示的にリセットする」
+  migrationによる再開(`resume/3`)と違い、「今回の起動は明示的にリセットする」
   ことを1回の呼び出しで表せる。実行のたびにリセットするかどうかを切り替えたい
   場合の典型的な使い方:
 
       reset = if mode == :a, do: %{afo: {0}, bar: {0}}, else: %{}
       MigSVtree.SupTree.start_link(topology, reset: reset)
+
+  `handoff:` で使う `MigSVtree.Handoff` の登録名を指定できる(既定は
+  `MigSVtree.Handoff`)。
   """
   @spec start_link(node_spec(), keyword()) :: Supervisor.on_start()
   def start_link(topology, opts) do
     opts
     |> Keyword.get(:reset, %{})
-    |> MigSVtree.Handoff.put_states()
+    |> MigSVtree.Handoff.put_states(handoff(opts))
 
     start_link(topology)
   end
@@ -78,51 +81,120 @@ defmodule MigSVtree.SupTree do
   def build_spec({:worker, child_spec}) when is_map(child_spec), do: child_spec
 
   @doc """
-  ある BEAM VM (例: `:afo`) で動いている SV tree を丸ごと停止し、別の BEAM VM
-  (例: `:bar`) に引き継ぎたいときに、送る側で呼ぶ。
+  `topology` を、宛先の BEAM に `key` で送り、受け取り側が受け取ったことを
+  確かめるまで待つ。ツリーの停止はしない(停止まで含めるなら `migrate_out/4`)。
 
   `topology` を辿って `:worker` ノードが参照しているモジュールを自動的に
-  収集し、`MigSVtree.Handoff.put_modules_and_term/3` で `topology` と一緒に
-  1回の put にまとめて送る (呼び出し側でモジュールを手動で列挙する必要はない)。
+  収集し、`topology` と一緒に1回の put にまとめて送る。
 
-  各ワーカー自身の状態は、この関数の対象外。木を `Supervisor.stop/1` で
-  グレースフルに停止すれば、各ワーカーが自分の `terminate/2` で
-  `MigSVtree.Handoff.put_state/2` する (既存の仕組みがそのまま機能する)。
+  `opts`:
 
-  典型的な使い方:
-
-      :ok = MigSVtree.SupTree.put_handoff(:afo, current_topology)
-      Supervisor.stop(:afo)
+  - `:to` — 宛先。blid でも buid でもよい(UUID の形なら buid)。省くと、
+    自分以外に名前を持つ BEAM がちょうど1つならそれを宛先にする
+    (`resolve_destination/1`)。
+  - `:ack_timeout` — 受け取り側の確認を待つ時間(既定 5000 ms)。確認が
+    取れなければ `{:error, :ack_timeout}`。送ったものは残るので、遅れて
+    受け取り側が受け取ればツリーはそちらで動く。
+  - `:handoff` — `MigSVtree.Handoff` の登録名(既定 `MigSVtree.Handoff`)。
   """
-  @spec put_handoff(term(), node_spec()) :: :ok | {:error, term()}
-  def put_handoff(key, topology) do
-    modules = topology |> collect_modules() |> Enum.uniq()
-    MigSVtree.Handoff.put_modules_and_term(key, modules, topology)
+  @spec put_handoff(term(), node_spec(), keyword()) :: :ok | {:error, term()}
+  def put_handoff(key, topology, opts \\ []) do
+    with {:ok, buid} <- resolve_destination(opts) do
+      send_topology(buid, key, topology, opts)
+    end
+  end
+
+  defp send_topology(buid, key, topology, opts) do
+    modules = topology |> collect_modules() |> uniq()
+
+    MigSVtree.Handoff.send_bundle(buid, key, modules, topology,
+      server: handoff(opts),
+      ack_timeout: Keyword.get(opts, :ack_timeout, 5_000)
+    )
   end
 
   @doc """
-  put_handoff/2 で送られたツリーを受け取る側で呼ぶ。
+  `opts` の `:to` から宛先の buid を決める。送る前(ツリーを止める前)に
+  呼ばれ、宛先が今生きていることも bns で確かめる(決定 9、10)。
 
-  まだ put されていなければ、`MigSVtree.Handoff.await_modules_and_term/2` に
-  よって push で起こされるまで待つ (busy waiting しない)。デフォルトの
-  `timeout` は `:infinity` — 受け取り側は起動直後から無期限に待ち受ける、
-  という使い方を想定している。
+  - `to:` が UUID の形(`Bns.uuid?/1`) — buid とみなし、その BEAM が blid を
+    名乗って生きていれば `{:ok, buid}`。
+  - `to:` がそれ以外 — blid とみなし、bns で buid を引く。
+  - `to:` が無い — 自分以外に名前を持つ BEAM がちょうど1つなら、その buid。
+    0 個なら `{:error, :no_destination}`、2 個以上なら
+    `{:error, {:ambiguous, blids}}`。
 
-  成功したら、含まれる各モジュールを `:code.purge/1` → `:code.load_binary/3`
-  でこの BEAM にロードしたうえで `{:ok, topology}` を返す。ツリーの起動自体
-  (`MigSVtree.SupTree.start_link/1`) は呼び出し側が行うこと。
+  宛先が見つからなければ `{:error, {:no_such_destination, to}}`。自分自身は
+  宛先にできない(`{:error, :destination_is_self}`)。
+  """
+  @spec resolve_destination(keyword()) :: {:ok, binary()} | {:error, term()}
+  def resolve_destination(opts) do
+    %{buid: self_buid, bns: bns} = MigSVtree.Handoff.info(handoff(opts))
+    lookup = [fresh: true, server: bns]
+
+    result =
+      case Keyword.get(opts, :to) do
+        nil ->
+          case Bns.list(lookup) do
+            {:ok, names} ->
+              case Enum.reject(names, fn {_blid, buid} -> buid == self_buid end) do
+                [{_blid, buid}] -> {:ok, buid}
+                [] -> {:error, :no_destination}
+                others -> {:error, {:ambiguous, Enum.map(others, fn {blid, _} -> blid end)}}
+              end
+
+            error ->
+              error
+          end
+
+        to when is_binary(to) ->
+          if Bns.uuid?(to) do
+            buid = downcase_uuid(to)
+
+            case Bns.blid_of(buid, lookup) do
+              {:ok, _blid} -> {:ok, buid}
+              {:error, :not_found} -> {:error, {:no_such_destination, to}}
+              error -> error
+            end
+          else
+            case Bns.buid_of(to, lookup) do
+              {:ok, buid} -> {:ok, buid}
+              {:error, :not_found} -> {:error, {:no_such_destination, to}}
+              error -> error
+            end
+          end
+      end
+
+    case result do
+      {:ok, ^self_buid} -> {:error, :destination_is_self}
+      other -> other
+    end
+  end
+
+  @doc """
+  `put_handoff/3` で自分宛てに送られたツリーを受け取る。
+
+  まだ届いていなければ届くまで待つ(Zenohex では subscribe、ZenohexPico では
+  ポーリング)。デフォルトの `timeout` は `:infinity`。
+
+  受け取ると、まず消費済みマーカーを書いて送り手に知らせ(`MigSVtree.Handoff.
+  await_bundle/3`)、それから含まれる各モジュールをこの BEAM にロードして
+  `{:ok, topology}` を返す。ツリーの起動自体(`start_link/1`)は呼び出し側が
+  行うこと。`opts` は `:handoff`。
 
   典型的な使い方:
 
       {:ok, topology} = MigSVtree.SupTree.await_handoff(:afo, :infinity)
       {:ok, _pid} = MigSVtree.SupTree.start_link(topology)
   """
-  @spec await_handoff(term(), timeout()) :: {:ok, node_spec()} | {:error, :timeout | term()}
-  def await_handoff(key, timeout \\ :infinity) do
-    case MigSVtree.Handoff.await_modules_and_term(key, timeout) do
+  @spec await_handoff(term(), timeout(), keyword()) ::
+          {:ok, node_spec()} | {:error, :timeout | term()}
+  def await_handoff(key, timeout \\ :infinity, opts \\ []) do
+    case MigSVtree.Handoff.await_bundle(key, timeout, handoff(opts)) do
       {:ok, %{modules: modules, term: topology}} ->
         Enum.each(modules, fn %{module: module, filename: filename, binary: binary} ->
-          :code.purge(module)
+          # AtomVM has no :code.purge/1.
+          if not atomvm?(), do: :code.purge(module)
           :code.load_binary(module, filename, binary)
         end)
 
@@ -136,36 +208,66 @@ defmodule MigSVtree.SupTree do
   @doc """
   実行中のSVツリーを丸ごと停止し、`key` を使って別BEAMに引き継ぐ。
 
-  `Supervisor.stop/1` を先に呼び、各workerの `terminate/2` が確実に走って
-  `MigSVtree.Handoff.put_state/2` されたことを保証してから `put_handoff/2` する
-  (逆順だと `put_handoff/2` の後に停止が完了するまでの間に、受け側が
-  stateなしで起動してしまいうる)。
+  手順は、宛先を決めて生きていることを確かめる(`resolve_destination/1`) →
+  `Supervisor.stop/1` → 送って受け取り側の確認を待つ。宛先が決まらなければ
+  ツリーを止めずにエラーを返す。`Supervisor.stop/1` を送る前に呼ぶのは、
+  各workerの `terminate/2` が `MigSVtree.Handoff.put_state/3` を済ませてから
+  受け取り側が起動するようにするため。
+
+  確認が取れなかった場合(`{:error, :ack_timeout}` など)、ツリーはこの BEAM
+  では止まったまま。どうするかはアプリが決める(決定 8)。
 
   `sv_name` はsupervisorの子孫プロセス自身から呼ぶとデッドロックする
   (supervisorが自分の子の終了を待つ一方、子は自分の呼び出しの返事を待つため)。
   必ずtreeの外側にいるプロセスから呼ぶこと。
 
+  `opts` は `put_handoff/3` と同じ(`:to`、`:ack_timeout`、`:handoff`)。
+
   典型的な使い方:
 
-      MigSVtree.SupTree.migrate_out(:afo, :afo, current_topology)
+      MigSVtree.SupTree.migrate_out(:afo, :afo, current_topology, to: "cores3")
   """
-  @spec migrate_out(sv_name :: atom(), key :: term(), topology :: node_spec()) ::
+  @spec migrate_out(sv_name :: atom(), key :: term(), topology :: node_spec(), keyword()) ::
           :ok | {:error, term()}
-  def migrate_out(sv_name, key, topology) do
-    :ok = Supervisor.stop(sv_name)
-    put_handoff(key, topology)
+  def migrate_out(sv_name, key, topology, opts \\ []) do
+    case resolve_destination(opts) do
+      {:ok, buid} ->
+        :ok = Supervisor.stop(sv_name)
+
+        case send_topology(buid, key, topology, opts) do
+          :ok ->
+            MigSVtree.Log.info(~c"migsvtree: migrated ~p out to ~ts", [sv_name, buid])
+            :ok
+
+          {:error, reason} = error ->
+            MigSVtree.Log.warning(
+              ~c"migsvtree: ~p was stopped but the handoff to ~ts was not confirmed (~p)",
+              [sv_name, buid, reason]
+            )
+
+            error
+        end
+
+      {:error, reason} = error ->
+        MigSVtree.Log.warning(~c"migsvtree: ~p not migrated: no destination (~p)", [
+          sv_name,
+          reason
+        ])
+
+        error
+    end
   end
 
   @doc """
-  `await_handoff/2` で届いたツリーをそのまま起動する。
+  `await_handoff/3` で届いたツリーをそのまま起動する。
 
   典型的な使い方:
 
       {:ok, _pid} = MigSVtree.SupTree.resume(:afo, :infinity)
   """
-  @spec resume(key :: term(), timeout()) :: Supervisor.on_start() | {:error, term()}
-  def resume(key, timeout \\ :infinity) do
-    case await_handoff(key, timeout) do
+  @spec resume(key :: term(), timeout(), keyword()) :: Supervisor.on_start() | {:error, term()}
+  def resume(key, timeout \\ :infinity, opts \\ []) do
+    case await_handoff(key, timeout, opts) do
       {:ok, topology} -> start_link(topology)
       error -> error
     end
@@ -184,7 +286,7 @@ defmodule MigSVtree.SupTree do
   `:dynsupervisor`ノードは`{:dynsupervisor, name, []}`(子は常に空)として
   復元する。`DynamicSupervisor.which_children/2`は動的に追加された子の`id`を
   常に`:undefined`で返す仕様上、個々の子のchild_specは元々追跡されておらず
-  自動復元できない — これは`put_handoff/2`/`migrate_out/3`が元々持っている
+  自動復元できない — これは`put_handoff/3`/`migrate_out/4`が元々持っている
   制約(動的に追加された子はtopologyに含まれず引き継がれない)と同じ前提で
   あり、`derive_topology/1`が新たに追加する制約ではない。DSVへ子を追加する
   ロジックは、起動後にアプリ側が改めて行うことを想定している。
@@ -203,7 +305,7 @@ defmodule MigSVtree.SupTree do
   典型的な使い方:
 
       topology = MigSVtree.SupTree.derive_topology(:afo)
-      :ok = MigSVtree.SupTree.migrate_out(:afo, :afo, topology)
+      :ok = MigSVtree.SupTree.migrate_out(:afo, :afo, topology, to: "cores3")
   """
   @spec derive_topology(atom() | pid(), module()) :: node_spec()
   def derive_topology(sup, dynamic_module \\ MigSVtree.SupTree.Dynamic) do
@@ -259,6 +361,22 @@ defmodule MigSVtree.SupTree do
     with {:dictionary, dict} <- Process.info(pid, :dictionary) do
       match?({:supervisor, ^dynamic_module, _arity}, dict[:"$initial_call"])
     end
+  end
+
+  defp handoff(opts), do: Keyword.get(opts, :handoff, MigSVtree.Handoff)
+
+  defp atomvm?, do: :erlang.system_info(:machine) == ~c"ATOM"
+
+  # AtomVM has no Enum.uniq/1.
+  defp uniq(list) do
+    list
+    |> Enum.reduce([], fn x, acc -> if x in acc, do: acc, else: [x | acc] end)
+    |> Enum.reverse()
+  end
+
+  # Bns.uuid?/1 accepts either case; buids are lowercase.
+  defp downcase_uuid(uuid) do
+    for <<c <- uuid>>, into: <<>>, do: <<if(c in ?A..?F, do: c + 32, else: c)>>
   end
 
   defp collect_modules({:worker, %{start: {module, _fun, _args}}}), do: [module]

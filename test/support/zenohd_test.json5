@@ -1,0 +1,17 @@
+// migsvtree のテスト用の zenohd 設定。test/test_helper.exs が起動する。
+// ふだん使う 7447 や bns のテスト（17460）とぶつからないよう、別のポートで待ち受ける。
+{
+  mode: "router",
+  listen: { endpoints: ["tcp/127.0.0.1:17461"] },
+  scouting: { multicast: { enabled: false } },
+  // bns の生存確認（@/*/router）に要る。
+  adminspace: { enabled: true, permissions: { read: true, write: false } },
+  plugins: {
+    storage_manager: {
+      storages: {
+        migsvtree: { key_expr: "migsvtree/**", volume: "memory" },
+        bns: { key_expr: "bns/**", volume: "memory" },
+      },
+    },
+  },
+}

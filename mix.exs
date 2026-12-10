@@ -4,7 +4,7 @@ defmodule MigSVtree.MixProject do
   def project do
     [
       app: :migsvtree,
-      version: "0.1.5",
+      version: "0.2.0",
       elixir: "~> 1.20",
       start_permanent: Mix.env() == :prod,
       elixirc_paths: elixirc_paths(Mix.env()),
@@ -26,8 +26,12 @@ defmodule MigSVtree.MixProject do
   # Run "mix help deps" to learn about dependencies.
   defp deps do
     [
-      {:zenohex, "~> 0.9.0"},
-      {:zenohackput, git: "https://github.com/kikuyuta/zenohackput.git"}
+      {:bns, github: "biyooon-ex/bns"},
+      # The application chooses one, as with bns: Zenohex on the BEAM (Mac,
+      # Linux, Nerves), ZenohexPico on AtomVM.
+      {:zenohex, "~> 0.10", optional: true},
+      # Same version as bns and the AtomVM firmware.
+      {:zenohex_pico, "== 0.1.0-alpha.5", optional: true}
     ]
   end
 end

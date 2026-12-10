@@ -27,7 +27,7 @@ defmodule MigSVtree.MigratableTest do
   alias MigSVtree.Test.OverridingMigratable
 
   setup do
-    start_supervised!(MigSVtree.Handoff)
+    MigSVtree.Test.Node.start(:default)
     :ok
   end
 
@@ -47,6 +47,9 @@ defmodule MigSVtree.MigratableTest do
 
   test "terminate/2 persists state via Handoff.put_state, and the next init/1 restores it via Handoff.get_state" do
     :ok = Handoff.put_state(MigratableCounter, 0)
+    # Zenoh does not order a put before a later get (see sup_tree_reset_test),
+    # and the previous test put another value under the same name.
+    Process.sleep(50)
 
     {:ok, pid} = MigratableCounter.start_link(0)
     assert MigratableCounter.bump() == 1
@@ -56,6 +59,7 @@ defmodule MigSVtree.MigratableTest do
     # trap_exit (injected by Migratable) makes a normal GenServer.stop reliably
     # run terminate/2, which persists the state via Handoff.put_state.
     :ok = GenServer.stop(pid)
+    Process.sleep(50)
 
     {:ok, _pid2} = MigratableCounter.start_link(0)
     assert MigratableCounter.value() == 2

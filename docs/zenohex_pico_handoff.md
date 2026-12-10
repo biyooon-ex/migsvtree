@@ -309,7 +309,8 @@ subscriber を先に declare してから get し、重複は `handoff_id` で�
    のスレッドを止めるため。対称設計ではツリーを動かしている間も待ち受け
    続けるので、通信量・電力も考慮が必要。
    → **2026-12-09 確定**:
-   - 間隔は既定値 100ms を持ち、後から変更できる。起動時は子として起動
+   - 間隔は既定値 100ms を持ち、後から変更できる（**2026-12-11 に既定を
+     1000ms に変更。決定 15**）。起動時は子として起動
      するときのオプション（`poll_interval_ms:`）を基本とし、
      `config :migsvtree, poll_interval_ms: ...` を代わりの手段とする。
      実行中も `MigSVtree.Handoff.set_poll_interval/1` のような関数で変更
@@ -461,7 +462,8 @@ ZID がルーターの `@/*/router` に載っているかで判定、名前の�
    - **確認を待つ時間は既定 5 秒、`migrate_out(..., ack_timeout: ms)` で変え
      られる**（2026-12-10、ユーザー決定）。受け取り側が ESP32 でも、ポーリング
      で気づくまで最大 100ms、マーカーを書くまでの get と put を合わせて 1 秒
-     以内の見込み。
+     以内の見込み（2026-12-11 の決定 15 で既定の間隔を 1000ms にしたので、
+     気づくまで最大 約 1.1 秒。それでも 5 秒に収まる）。
    - **受け取り側は、ハンドオフを読んだらモジュールのロードとツリーの起動の
      前に消費済みマーカーを書く**（2026-12-10、ユーザー決定）。ESP32 での
      ロードの時間が送信側の待ち時間に響かないようにするため。マーカーを
@@ -601,6 +603,171 @@ ZID がルーターの `@/*/router` に載っているかで判定、名前の�
     - キーは、たとえば `migsvtree/v0.1/<種別>/<宛先 buid>/<key>`、state は
       `migsvtree/v0.1/state/<name>` のようになる（具体的な形は実装時に決める）。
 
+15. **ポーリングの既定の間隔は 1000ms にする**（2026-12-11、ユーザー決定。
+    論点 3 の確定事項の 100ms を変更）。bns の `Bns.Zenoh.watch` の既定に
+    合わせる。
+    - 理由（bns の実装時の測定）: ESP32 の get は 1 回約 100ms かかるので、
+      100ms ごとだとポーリングのプロセスが時間の半分ほど NIF の中で止まる。
+    - 間隔は `poll_interval_ms:` で変えられ、実行中も
+      `Bns.Zenoh.set_poll_interval(ref, ms)` で次の回から変わる。
+      `poll_get_timeout_ms:` の既定は 500ms。
+    - 決定 8 の確認待ち（既定 5 秒）には、気づくまでの最大 約 1.1 秒を含めても
+      収まる。
+    - watch 1 つにつき間隔ごとに get が 1 回走るので、ESP32 では watch の数を
+      増やさず、キー式をまとめる。
+
+16. **汎用の term の API（`put_term` / `get_term` / `await_term`）は削除する**
+    （2026-12-11、ユーザー決定）。使っているのはテストだけで、phototaxis と
+    migsvtest は `SupTree` と `Migratable` しか使っていない。
+    `put_modules_and_term` などモジュールを送る関数も、ハンドオフの内側だけで
+    使う関数にする。
+17. **1 つの BEAM の中で Handoff を複数動かせるようにする**（2026-12-11、
+    ユーザー決定）。`:name` のオプション（既定 `MigSVtree.Handoff`）と、自分の
+    buid を聞く bns のサーバーを指定する `:bns`（既定 `Bns`）を足す。テストで
+    送る側と受け取る側を 1 つの BEAM の中に置く（bns の `instance:` を変えて
+    buid を分ける）ため。
+18. **今回の変更で migsvtree を 0.2.0 に上げ、キーの接頭辞は
+    `migsvtree/v0.2/...` にする**（2026-12-11、ユーザー決定。決定 14 の規則に
+    よる）。接頭辞は mix.exs の版からコンパイル時に作り、上げ忘れを防ぐ。
+19. **キーの形**（2026-12-11、ユーザー決定）:
+    - ハンドオフ: `migsvtree/v0.2/handoff/<宛先 buid>/<key>`。中身は
+      `%{handoff_id:, from: 送信元 buid, modules:, term:}`。受け取ったら同じ
+      キーを `%{consumed: handoff_id, by: buid}` で上書きする（案 B）。
+    - 状態: `migsvtree/v0.2/state/<name>`（意味は今と同じ、last-write-wins）。
+    - 受け取り側は BEAM ごとに `migsvtree/v0.2/handoff/<自分の buid>/**` を
+      1 つだけ watch する。送る側は確認を待つ間だけ
+      `migsvtree/v0.2/handoff/<宛先 buid>/<key>` を watch する。
+20. **`get_state` で get がエラーになったときは、今のまま数回やり直したあと
+    既定の状態を返し、警告のログを出す**（2026-12-11、ユーザー決定。案 a）。
+    セッションが切れていると移ってきたツリーが初期の状態で動き出すことがあるが、
+    決定 11 と同じく凝った仕組みは作らない。
+
+- **見つかった問題（2026-12-11、実装中に Claude が確認。→ 決定 21 で (b) に決定）: ZenohexPico は
+  約 4 KB を超える値を受け取れない**。zenoh-pico の分割された受信を組み立てる
+  バッファ `Z_FRAG_MAX_SIZE` の既定が 4096 バイト（`cmake/feature_config.cmake`）
+  で、これより大きいメッセージは受け取れない。get は何も返さない（エラーにも
+  ならず `{:ok, []}`）。Mac の ZenohexPico で、4,000 バイトの値は読めて 5,000
+  バイトは読めなかった。bns の ESP32 用ファームウェアのビルドのログも
+  `Fragmented message max size: 4096`。
+  - 影響: ESP32 は**モジュールの入ったハンドオフを受け取れない**（`SmallSV` の
+    object code だけで 5.4 KB、`SupTree` は 24 KB）。worker の状態も 4 KB を
+    超えると読めない。ESP32 から送るのは問題ない（Mac の ZenohexPico から
+    5.4 KB を送れた）。
+  - 案: (a) ファームウェア（と Unix の ZenohexPico）を `Z_FRAG_MAX_SIZE` を
+    大きくしてビルドし直す（CoreS3 は PSRAM があるので余地はある。zenohex_pico の
+    開発者に設定で変えられるよう頼む）。(b) migsvtree が値を 4 KB 未満に
+    分けて送り、受け取り側で組み立てる。(c) 両方。
+  - テストでは、ZenohexPico が受け取るハンドオフはモジュールを含めずに確かめて
+    いる。
+
+21. **4 KB の問題には (b) で対処する: migsvtree が大きな値を 4 KB 未満に分けて
+    送り、受け取り側で組み立てる**（2026-12-11、ユーザー決定）。(a) の
+    `Z_FRAG_MAX_SIZE` を大きくする案は、モジュールが大きくなれば結局足りなく
+    なるため採らない。分け方の詳細は未定。**実装は後回し（決定 23）**。
+    分け方の案（Claude、2026-12-11）: ハンドオフのキーには小さな目録
+    （handoff_id、断片の数、大きさ、hash）だけを置き、本体は
+    `migsvtree/v0.2/chunk/...` に 3,000 バイトずつ番号を付けて置く（番号ごとの
+    キーは次に送るときに上書きされ、溜まらない。各断片にも handoff_id を入れる）。
+    断片を全部 put してから目録を put し、受け取り側は目録が届いたら断片を
+    まとめて get して hash を確かめ、欠けていればやり直す。worker の状態にも
+    使い、小さい値は分けない。
+
+22. **ESP32 では `derive_topology/1` を使わず、topology は今のまま引数で渡す。
+    `:dynsupervisor` は ESP32 では使えないと README に書く**（2026-12-11、
+    ユーザー決定）。
+    - 手元の AtomVM のソース（2026-09 時点）には `:supervisor.get_childspec/2`
+      と、他のプロセスの `Process.info(pid, :dictionary)` が無く、
+      `derive_topology/1` は静的な Supervisor だけのツリーでも動かない。
+      `migrate_out/4` は topology を引数で受け取るので、`start_link` に渡したもの
+      をそのまま渡せばよい（phototaxis の Migrator も同じ形）。違いは、起動後に
+      静的な Supervisor へ `start_child` で足した子が含まれないことだけ。
+    - 動的に足した子は、どちらの方法でも渡さない（移った先でアプリがルートから
+      展開し直す。ユーザーの従来の方針）。
+    - AtomVM には `DynamicSupervisor` のモジュールが無く、`{:dynsupervisor, ...}`
+      を含む topology は ESP32 では起動できない。代わりの仕組みは作らない。
+    - topology を SupTree に覚えさせる案（ルートに小さな子を足す）は採らない。
+
+23. **分ける仕組み（決定 21）は後回しにし、まず分けずに実装する**（2026-12-11、
+    ユーザー決定）。そのかわり次の 4 点を入れる。
+    1. 送る側が BEAM なら、object code に `:beam_lib.strip/1` をかけてから送る
+       （ドキュメント・デバッグ情報を落とす。ロードと実行には影響しない）。
+       AtomVM には `:beam_lib` が無いので、ESP32 から送るときはかけない
+       （AtomVM の packbeam がどこまで落としているかは未確認）。
+    2. ハンドオフに入れるファイル名は、フルパスではなくファイル名だけにする
+       （1 モジュールあたり約 100 バイト減る）。
+    3. ハンドオフが約 3,900 バイトを超えたら警告のログを出す（エラーにはしない。
+       相手が Nerves なら受け取れるため。送る側は相手の種類を知らない）。
+    4. 「ESP32 が受け取れる値は 1 つ約 3.9 KB まで」を README に書く。
+    - **測った値**（Claude、Mac の ZenohexPico、2026-12-11）: 受け取れる値の
+      上限は、88 文字のキーで約 3,950 バイト（キーが長いと下がる）。ハンドオフの
+      大きさは、約 250 バイト + モジュール 1 つにつき約 260 バイト + object code。
+
+      | ハンドオフの中身 | そのまま | strip 後 | ESP32 で受け取れるか |
+      |---|---|---|---|
+      | モジュールなし | 244 | 244 | 受け取れる |
+      | `HandoffCounter` 1 つ | 9,901 | 2,410 | strip すれば受け取れる |
+      | `HandoffCounter` + `Counter` | 16,943 | 4,116 | 受け取れない（わずかに超える） |
+      | `SupTree` 1 つ | 24,437 | 4,202 | 受け取れない |
+
+      モジュール単体の strip 前と後: `Counter` 6,800 → 1,464、`HandoffCounter`
+      9,396 → 1,905、`SmallSV` 5,488 → 929、`SupTree` 23,956 → 3,721。zlib で
+      圧縮しても strip 後の大きさはほとんど変わらない。
+    - つまり strip すれば、小さな GenServer 1 つ（strip 後 2〜3 KB まで）の
+      ツリーなら分けずに ESP32 へ送れる。2 つ以上はほぼ超える。worker の状態は
+      別のキーなので、それぞれ約 3.9 KB まで。
+    - テストでは、ZenohexPico のノードに `HandoffCounter` 1 つのツリーを
+      受け取らせて確かめる。
+
+### bns の変更の受け取り（2026-12-11）
+
+bns 側の回答は `~/git/bns/docs/migsvtree_handoff.md`（bns の決定 30〜33）。
+依頼 1〜3 はすべて bns の main に入った（Mac で Zenohex / ZenohexPico の両方で
+テストが通過。ESP32 の実機確認はこれから）。依頼と違う点:
+
+- ポーリングの既定の間隔は 1000ms（→ 決定 15 で migsvtree も合わせた）。
+- delete は watch で知らせない（案 B は delete を使わないので影響なし）。
+- `ref` は opaque（`Bns.Zenoh.Watch.ref()`）。`^ref` で受ける。`watch` が
+  返る前に最初の通知が届いていることがある。
+- subscriber に届く Sample にもルーターのタイムスタンプが付く（未確認の点は
+  解消）。
+- セッションが閉じても watch は止まらない。watch を使うプロセスをセッションを
+  持つプロセスと同じ `one_for_all` の部分木に置けばよい（決定 3 の構成どおり）。
+- `Bns.uuid?/1` が公開された（決定 9 の判定に使う）。
+
+ESP32 での確認で bns の API が変わる可能性はあるが、楽観的に見て実装を
+進める（2026-12-11、ユーザー判断）。
+
+### 実装の進み具合（2026-12-11）
+
+段階 1〜3（実装の順番の案の 1〜5）を 1 回で入れた。
+
+- 依存: bns（`github: "biyooon-ex/bns"`）、Zenohex `~> 0.10` と ZenohexPico
+  `== 0.1.0-alpha.5`（どちらも optional）。zenohackput を外した。版は 0.2.0。
+- `MigSVtree.ZenohConfig`、セッションを開き直す処理、セッションの無い分岐、
+  `put_term` / `get_term` / `await_term`（決定 16）を削除した。
+- `MigSVtree.Handoff`: `:session`（ref か MFA）、`:name`、`:bns`、`:zenoh`、
+  `:poll_interval_ms`（既定 1000、`config` でも可）、`:poll_get_timeout_ms`。
+  すべて `Bns.Zenoh` を通す。自分宛てのキーを `Bns.Zenoh.watch` で 1 つだけ
+  待ち、届いたハンドオフは受け取り手が来るまで手元に置く。受け取ると消費済み
+  マーカーを書いてから返す。送る側は宛先のキーを watch してマーカーを待つ
+  （`send_bundle/5`、`await_bundle/3`、`info/1`、`set_poll_interval/2`）。
+- `MigSVtree.SupTree`: `put_handoff/3`、`await_handoff/3`、`migrate_out/4`、
+  `resume/3` に `:to`、`:ack_timeout`、`:handoff` を足した。
+  `resolve_destination/1` が決定 9・10 のとおり宛先を決める。AtomVM には
+  `:code.purge/1` が無いので、AtomVM では呼ばない。
+- ログは `MigSVtree.Log`（`:logger`）。
+- テスト: `test/support/zenohd.ex` がテスト用の zenohd（127.0.0.1:17461、
+  `migsvtree/**` と `bns/**` の Storage、読める adminspace）を起動する。
+  `test/support/node.ex` が 1 つの BEAM の中にセッション・bns・Handoff を持つ
+  ノードを複数立てる。ZenohexPico のノードとのやり取りも 1 件ある。
+  58 件が通る（Mac、zenohd 1.10.2）。
+- テストで見つけて直したこと: `Bns.Zenoh.get` は Zenohex の一時的な
+  「channel is empty and closed」を `{:ok, []}` にするので、put の直後の
+  `get_state` が空になることがあった。空の答えもやり直すようにした（決定 20 の
+  やり直しを空の場合にも広げた）。
+- 残り: README、AtomVM で使えない関数の点検（exatomvm の `funcs.txt` との
+  突き合わせ）、上の 4 KB の問題、`derive_topology` の扱い（未決）。
+
 ### 2026-12-10 の終了時点の状況（再開用のまとめ）
 
 - **決まったこと**: 上の決定 1〜10。上の「まだ決まっていない論点」のうち、
@@ -612,7 +779,8 @@ ZID がルーターの `@/*/router` に載っているかで判定、名前の�
 - 残っていた細かい論点（キーの接頭辞の版、zenohd の設定、ESP32 での
   `:code.get_object_code/1`）は 2026-12-11 に決定 12〜14 で決着。**設計の論点は
   すべて決着**し、次は実装に移れる。
-- **bns のリポジトリに渡す依頼（文面は作成済み、未送付の可能性あり）**:
+- **bns のリポジトリに渡す依頼**（2026-12-11 に `docs/bns_requests_handoff.md`
+  にまとめた）:
   (1) `:session` と `:zid` に ref / 値と `{M, F, A}` の両方を受け付ける
   （決定 3 の続き）、(2) `Bns.Zenoh` を公開の API にし `watch` / `unwatch` を
   足す（決定 5・7）、(3) UUID の形の blid を拒む（決定 9）。

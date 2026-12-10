@@ -7,7 +7,7 @@ defmodule MigSVtree.SupTreeResetTest do
   alias MigSVtree.Test.HandoffCounter
 
   setup do
-    start_supervised!(MigSVtree.Handoff)
+    MigSVtree.Test.Node.start(:default)
     :ok
   end
 
