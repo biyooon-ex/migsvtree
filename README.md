@@ -81,7 +81,11 @@ migsvtree は Zenoh のセッションを開かない（決定 1、3）。アプ
 ```elixir
 children = [
   MyApp.ZenohSession,
-  {Bns, session: {MyApp.ZenohSession, :session, []}, blid: "bbg"},
+  {Bns,
+   session: {MyApp.ZenohSession, :session, []},
+   # ZenohexPico（ESP32）では zid も渡す（bns の README）
+   # zid: {MyApp.ZenohSession, :zid, []},
+   blid: "bbg"},
   {MigSVtree.Handoff, session: {MyApp.ZenohSession, :session, []}},
   MyApp.Migrator
 ]
@@ -90,8 +94,17 @@ Supervisor.start_link(children, strategy: :one_for_all)
 ```
 
 `MyApp.ZenohSession` はセッションを開いて持っておくだけのプロセス（例えば
-`Agent`）。セッションの開き方は bns の README にある。`MigSVtree.Handoff` の
-オプションは次のとおり。
+`Agent`）。セッションの開き方は bns の README にある。
+
+- bns と `MigSVtree.Handoff` は `init` で `{M, F, A}` を呼んでセッションを
+  取りに来る。`MyApp.ZenohSession` は、セッションが開けてから `init` を返す
+  （ESP32 なら Wi-Fi がつながるまで待つ）か、開けなければ落ちるようにする。
+- `MigSVtree.Handoff` は `init` で bns から自分の buid を受け取るので、bns の
+  後に置く。bns が居なければ `{:bns, Bns, reason}` で起動に失敗する。
+- AtomVM では Mix の application は起動されないが、migsvtree の application は
+  何も起動しないので、上の子を自分で起動すればよい。
+
+`MigSVtree.Handoff` のオプションは次のとおり。
 
 | オプション | 既定 | 意味 |
 | --- | --- | --- |
@@ -104,8 +117,11 @@ Supervisor.start_link(children, strategy: :one_for_all)
 
 `:poll_interval_ms` と `:poll_get_timeout_ms` は `config :migsvtree, ...` でも
 指定でき、動いている間は `MigSVtree.Handoff.set_poll_interval/2` で変えられる。
+AtomVM では `config` が読めるかを確かめていないので、オプションで渡す。
 
 ## ツリーを別の BEAM に引き継ぐ
+
+### ワーカーの書き方
 
 各ワーカーは `use MigSVtree.Migratable` を足すだけで、状態を引き継げるように
 なる。
@@ -118,6 +134,53 @@ defmodule MyWorker do
   # あとは handle_call などをふつうに書く
 end
 ```
+
+- `name` は状態のキー（`MigSVtree.Handoff.put_state/3` の名前）。省くと
+  モジュール名。
+- `use` は `use GenServer` をしたうえで、次の `init/1` と `terminate/2` を
+  足す。どちらも定義し直せる。
+  - `init/1`: `Process.flag(:trap_exit, true)` をして、引数を既定値に
+    `MigSVtree.Migratable.restore_state(name, default)` で状態を読む。
+  - `terminate/2`: `MigSVtree.Migratable.persist_state(name, state)` で状態を
+    書く。
+
+**ESP32 に送るワーカーは、`use` を使わずに書く**と小さくなる（`use GenServer`
+が足す既定の関数だけで、1 モジュールあたり約 400 バイト）。
+
+```elixir
+defmodule MyWorker do
+  @behaviour GenServer
+
+  def start_link(default), do: GenServer.start_link(__MODULE__, default, name: __MODULE__)
+
+  @impl true
+  def init(default) do
+    # これが無いと、Supervisor が止めるときに terminate/2 が呼ばれず、
+    # 状態が書かれない。
+    Process.flag(:trap_exit, true)
+    {:ok, MigSVtree.Migratable.restore_state(__MODULE__, default)}
+  end
+
+  @impl true
+  def terminate(_reason, state), do: MigSVtree.Migratable.persist_state(__MODULE__, state)
+
+  @impl true
+  def handle_call(:get, _from, state), do: {:reply, state, state}
+
+  # AtomVM の gen_server は handle_info/2 があるか確かめずに呼ぶ。
+  # trap_exit しているので {:EXIT, ...} もここに来る。
+  @impl true
+  def handle_info(_msg, state), do: {:noreply, state}
+end
+```
+
+- `@behaviour GenServer` だと `child_spec/1` が無いので、topology には子の
+  map を直接書く（`%{id: MyWorker, start: {MyWorker, :start_link, [0]}}`。
+  `restart` などは必要なら足す）。
+- 受ける呼び出しの種類に応じて `handle_call/3`、`handle_cast/2` も定義する
+  （定義していない呼び出しが来ると落ちる）。
+
+### 送る側と受け取る側
 
 送る側（ツリーの外のプロセスから呼ぶ。ツリーの中から呼ぶとデッドロックする）:
 
@@ -237,6 +300,11 @@ MigSVtree.SupTree.start_link(topology, reset: reset)
 - ログは Erlang の `:logger` に出す。AtomVM では、アプリが起動時に
   `:logger_manager` を起動しないとログは捨てられる。既定のレベルは `notice`
   なので、`info` を見るにはレベルを下げる。
+- 送るワーカーを小さくする方法は「ワーカーの書き方」。ほかに
+  `@compile :no_line_info`（行番号の情報を除く）、ワーカーの中の大きな処理を
+  送らないモジュール（受け取る側に元からあるもの）に移す、がある。
+  ハンドオフの大きさは、モジュール 1 つにつき約 260 バイト + strip 後の
+  object code、それに topology などで約 400 バイト。
 - AtomVM の実機での動作は、まだ確かめていない。
 
 ## 既知の制限
@@ -264,7 +332,12 @@ MigSVtree.SupTree.start_link(topology, reset: reset)
 
 - `MigSVtree.ZenohConfig` は無くなった。アプリが Zenoh のセッションを開き、
   bns と `MigSVtree.Handoff` を自分の Supervisor の下に置く（「起動のしかた」）。
-  migsvtree の Application は `Handoff` を起動しない。
+  migsvtree の Application は `Handoff` を起動しない。子に `MigSVtree.Handoff`
+  とだけ書いていたところは、`{MigSVtree.Handoff, session: ...}` にする。
+- `config :migsvtree, router_endpoint: ...` は使われなくなった。ルーターの
+  場所は、アプリがセッションを開くときの設定に書く。
+- アプリの deps に bns と、Zenohex（`~> 0.10`）か ZenohexPico を足す
+  （migsvtree では optional になった）。
 - `migrate_out/3` は `migrate_out/4`（`opts` に `:to` など）、
   `put_handoff/2` は `put_handoff/3`、`await_handoff/2` と `resume/2` は
   `opts` を取る `/3` になった。`opts` を省けば、`to:` なし（自分以外に名前を
@@ -277,8 +350,10 @@ MigSVtree.SupTree.start_link(topology, reset: reset)
   始める」処理と、`allowed_origin: :remote` の前提は要らない。
 - 汎用の `put_term` / `get_term` / `await_term` は無くなった（決定 16）。
 - キーは `Elixir.MigSVtree.Handoff/...` から `migsvtree/v0.2/...` に変わった。
-  zenohd の Storage を合わせる（「必要なもの」）。0.1 で書いた状態は 0.2
-  からは読めない。
+  zenohd の Storage（`Elixir.MigSVtree.Handoff/**`）を `migsvtree/**` と
+  `bns/**` に変え、adminspace を読めるようにする（「必要なもの」）。0.1 で
+  書いた状態は 0.2 からは読めない。
+- 0.1 と 0.2 の BEAM どうしは話せない。引き継ぐ相手は両方とも 0.2 にする。
 
 ## テスト
 

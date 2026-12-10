@@ -33,7 +33,7 @@ Nerves の phototaxis（`~/git/phototaxis`）や Mac の BEAM との間で引き
 | もの | 版 | 今の atomvm_phototaxis |
 | --- | --- | --- |
 | migsvtree | 0.2.0（`github: "biyooon-ex/migsvtree"` か `path:`） | 無し |
-| bns | `github: "biyooon-ex/bns"`（3749969 で確認） | 無し |
+| bns | `github: "biyooon-ex/bns"`（05d0e79 で確認） | 無し |
 | zenohex_pico | `== 0.1.0-alpha.5`（bns と migsvtree がこれを前提にする） | `0.1.0-alpha.3` |
 | AtomVM のファームウェア | zenoh-pico に修正を当てたもの（`~/git/bns/experiments/atomvm_patched_fw`。bns の README「Notes for ESP32」） | zenohex_pico の release の artifact |
 | zenohd | `migsvtree/**` と `bns/**` の Storage、読み取りのできる adminspace（migsvtree の README「必要なもの」） | `tcp/192.168.10.102:7447` |
@@ -100,7 +100,11 @@ Nerves の phototaxis（`~/git/phototaxis`）や Mac の BEAM との間で引き
 2. **`use MigSVtree.Migratable` を使わない**。中で `use GenServer` するので、
    1 と同じだけ大きくなる。代わりに、自分の `init/1` と `terminate/2` から
    `MigSVtree.Migratable.restore_state/2` と `persist_state/2` を呼ぶ（Nerves 版
-   の `Watcher.LedCounter` が今している書き方）。
+   の `Watcher.LedCounter` が今している書き方）。**`init/1` で
+   `Process.flag(:trap_exit, true)` を忘れない**（`Migratable` はこれをして
+   いる）。忘れると `migrate_out` の `Supervisor.stop` で `terminate/2` が
+   呼ばれず、状態が書かれない。書き方の例は migsvtree の README
+   「ワーカーの書き方」。
 3. **`@compile :no_line_info`**（2 つで約 200 バイト減る）。代わりにエラーの
    スタックトレースに行番号が出なくなる。1 で足りるなら要らない。
 4. ワーカーの中に大きな処理を書かない。ドライバや表示の変換（例えば
@@ -191,6 +195,8 @@ README「0.1 からの移行」）。
   防ぐ）。
 - 低照度で移動するときの宛先が見つからない（相手が落ちている）場合、
   `migrate_out` はツリーを止めずに `{:error, :no_destination}` などを返す。
+  `{:error, :no_router}`（ルーターが答えず判断できない）のときもツリーは
+  止めない。どちらも、次の低照度でまた試せばよい。
 
 ## 5. Nerves の phototaxis で変えること
 
@@ -200,7 +206,14 @@ Nerves 側も 0.2 に上げないと、ESP32 とは話せない（キーの接�
 - `{:migsvtree, tag: "v0.1.5"}` を 0.2 に上げ、`bns` と `{:zenohex, "~> 0.10"}`
   を足す。
 - セッションを開くプロセス、bns、`MigSVtree.Handoff` を起動の構成に足す
-  （`MigSVtree.ZenohConfig` は無くなった）。
+  （`MigSVtree.ZenohConfig` は無くなった）。今の `Phototaxis.Application` は
+  子に `MigSVtree.Handoff` とだけ書いているので、4-2 と同じ `one_for_all` の
+  部分木にする。
+- `config/target.exs` の `config :migsvtree, router_endpoint: ...` は使われ
+  なくなる。ルーターの場所はセッションを開くプロセスの設定に移す。
+- リポジトリの `zenohd_storage.json5` は 0.1 のキー
+  （`Elixir.MigSVtree.Handoff/**`）のまま。`migsvtree/**` と `bns/**` の
+  Storage と、読める adminspace に変える（migsvtree の README「必要なもの」）。
 - `Watcher.BuzzerWatcher` / `Watcher.LedCounter` を 4-1 の共通のコードにする。
 - `Watcher.Migrator` を 4-3 と同じに直す。
 
