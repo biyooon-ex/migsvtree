@@ -166,6 +166,12 @@ topology = {:supervisor, :afo, [{:worker, MyWorker.child_spec(0)}]}
 
 ### 注意
 
+- **受け取る側のモジュールは、送る側のもので置き換わる**。`:worker` の
+  `start` に書かれたモジュールは、送る側の object code が送られ、受け取る側で
+  ロードされる（受け取る側に同じ名前のモジュールがあっても、上書きされる）。
+  そのため、送るモジュールは両方の BEAM で動くコードでなければならない。
+  ワーカーが呼ぶほかのモジュール（ドライバなど）は送られないので、受け取る側に
+  同じ名前・同じ API のものが要る。ワーカーの状態の形も両方でそろえる。
 - `resume/3`（または `start_link/1`）を使い捨てのプロセス（`Task.start/1`
   など）から呼ぶと、ツリーのルートはそのプロセスにリンクされるので、
   そのプロセスが終わるとツリーも止まる。`{:ok, pid} = SupTree.resume(...)` の
@@ -211,6 +217,14 @@ MigSVtree.SupTree.start_link(topology, reset: reset)
   ほかのプロセスの辞書を読む手段が無いので、`derive_topology/1` は使えない
   （決定 22）。
 - **`:dynsupervisor` は使えない**。AtomVM には `DynamicSupervisor` が無い。
+- **BEAM から ESP32 へ送るモジュールは、AtomVM で動くコードにする**（前の
+  節の「受け取る側のモジュールは置き換わる」）。例えば Elixir の `Logger`
+  （`require Logger` して `Logger.info` などを呼ぶと `Logger.__should_log__/2`
+  などの呼び出しが入る）、`String`、`Regex` は AtomVM に無い。ログは
+  `:logger` を直接呼ぶ。AtomVM に有る関数の一覧は、exatomvm の deps の
+  `atomvm/priv/funcs.txt` にある。
+- OTP でコンパイルしたモジュールを AtomVM でロードするには、新しい AtomVM が
+  要る（2026 年 10 月ごろの互換性の修正以降。決定 13）。
 - AtomVM には `:code.purge/1` が無いので、モジュールのロードの前に purge
   しない。
 - ESP32 では自分宛てのハンドオフをポーリング（既定 1000 ms ごとの get）で
@@ -238,6 +252,29 @@ MigSVtree.SupTree.start_link(topology, reset: reset)
 するだけで消さない）。どちらかの BEAM で `MigSVtree.SupTree.start_link(topology)`
 を呼べば、各ワーカーが `init/1` で状態を読み直して続きから動く。どこで
 止まったかは、両方の BEAM のログ（`migsvtree:` で始まる）で追える。
+
+## 0.1 からの移行
+
+0.2 で API と前提が変わった。0.1 を使っていたアプリ（例えば phototaxis）は
+次を直す。
+
+- `MigSVtree.ZenohConfig` は無くなった。アプリが Zenoh のセッションを開き、
+  bns と `MigSVtree.Handoff` を自分の Supervisor の下に置く（「起動のしかた」）。
+  migsvtree の Application は `Handoff` を起動しない。
+- `migrate_out/3` は `migrate_out/4`（`opts` に `:to` など）、
+  `put_handoff/2` は `put_handoff/3`、`await_handoff/2` と `resume/2` は
+  `opts` を取る `/3` になった。`opts` を省けば、`to:` なし（自分以外に名前を
+  持つ BEAM がちょうど 1 つならそれ）で動く。
+- `migrate_out` は、宛先の BEAM が受け取ったことを確かめるまで待つ（既定
+  5 秒）。確かめられなければ `{:error, :ack_timeout}` を返す。
+- 宛先の BEAM は bns で名前（blid）を名乗っている必要がある。
+- ハンドオフは宛先の BEAM ごとのキーに送られ、受け取った印で 2 回目の
+  受け取りを防ぐ。0.1 で要った「受け取った直後に少し待ってから次の待ち受けを
+  始める」処理と、`allowed_origin: :remote` の前提は要らない。
+- 汎用の `put_term` / `get_term` / `await_term` は無くなった（決定 16）。
+- キーは `Elixir.MigSVtree.Handoff/...` から `migsvtree/v0.2/...` に変わった。
+  zenohd の Storage を合わせる（「必要なもの」）。0.1 で書いた状態は 0.2
+  からは読めない。
 
 ## テスト
 

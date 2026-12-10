@@ -718,6 +718,24 @@ ZID がルーターの `@/*/router` に載っているかで判定、名前の�
     - テストでは、ZenohexPico のノードに `HandoffCounter` 1 つのツリーを
       受け取らせて確かめる。
 
+24. **atomvm_phototaxis では、モジュールを送る形のまま、Watcher のコードを
+    Nerves と AtomVM で共通にし、上限に収まるまで小さくする**（2026-12-11、
+    ユーザー決定）。
+    - 背景（Claude の測定）: `Watcher.BuzzerWatcher` と `Watcher.LedCounter` の
+      2 つを strip しても、ハンドオフは 4,100 バイト（AtomVM 版）〜4,248 バイト
+      （Nerves 版）で、上限（約 3,950）を少し超える。topology だけなら約
+      400 バイト。また migsvtree は送り手のモジュールで受け手のモジュールを
+      上書きするので、Nerves 版（Elixir の `Logger` を呼ぶ）は ESP32 では
+      動かない。状態の形も 2 つの版で違う。
+    - 採らなかった案: 「モジュールを送らない」オプションを足す案と、分けて送る
+      仕組み（決定 21）を先に入れる案。
+    - 小さくする方法の測定: `use GenServer` を `@behaviour GenServer` に
+      変えると 2 つで約 800 バイト減り、ハンドオフは 3,292 バイトになる
+      （`use GenServer` が `child_spec/1`、`handle_call/3` などの既定の関数を
+      足すため）。さらに `@compile :no_line_info` で 3,085 バイト。
+      `use MigSVtree.Migratable` も中で `use GenServer` するので同じだけ増える。
+    - 引き継ぎ文書: `docs/atomvm_phototaxis_handoff.md`。
+
 ### bns の変更の受け取り（2026-12-11）
 
 bns 側の回答は `~/git/bns/docs/migsvtree_handoff.md`（bns の決定 30〜33）。
@@ -774,7 +792,27 @@ ESP32 での確認で bns の API が変わる可能性はあるが、楽観的�
   要件（決定 12）、ESP32 の制約（決定 22・23）、既知の制限と復旧（決定 11）、
   テストのしかた）。決定 12 に合わせて、ルートの `zenohd_storage.json5`
   （古い接頭辞のまま）は削除し、設定の例は README に載せた。
-- 残り: AtomVM で使えない関数の点検（exatomvm の `funcs.txt` との突き合わせ）。
+- AtomVM で使えない関数を点検した（2026-12-11、Claude）。migsvtree の各
+  `.beam` の imports（ほかのモジュールの関数の呼び出し）を、AtomVM の
+  `funcs.txt`（bns の `experiments/esp32_bns_check` の deps にあるもの。
+  `erlang:` の BIF も載っている）と突き合わせた。migsvtree 自身と bns への
+  呼び出しは除いた。AtomVM に無いものは次のとおりで、ESP32 で通る経路には
+  残っていない。
+  - `MigSVtree.Handoff`: `:beam_lib.strip/1`（AtomVM では呼ばない）、
+    `:erlang.phash2/2`（`use GenServer` が入れる既定の `handle_cast/2` の中。
+    Handoff は cast を使わないので、予期しない cast が来たときだけ呼ばれ、
+    どのみちエラーになる）。
+  - `MigSVtree.SupTree`: `:code.purge/1`（AtomVM では呼ばない）、
+    `:supervisor.get_childspec/2` と `Map.take/2`（どちらも
+    `derive_topology/1` の中。ESP32 では使わない。決定 22）。
+  - `MigSVtree.SupTree.Dynamic`、`MigSVtree.SmallDSV`、`DynSVtest`:
+    `DynamicSupervisor`（ESP32 では使えない。決定 22）。
+  - `DynSVhook`、`MigSVtree.Migratable`: `elixir_quote` など、マクロが
+    コンパイル時に使うものだけ。実行時には呼ばれない。
+  - この点検は直接の呼び出しだけを見ている。exavmlib の `Enum` などの中身が
+    OTP の Elixir と同じに動くか、実機で動くかは、まだ確かめていない。
+- 残り: ESP32 の実機での確認。分けて送る仕組み（決定 21）。zenohackput の
+  Zenohex 0.10 への対応（別のリポジトリ）。
 
 ### 2026-12-10 の終了時点の状況（再開用のまとめ）
 
