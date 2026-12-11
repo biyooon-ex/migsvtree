@@ -305,6 +305,13 @@ MigSVtree.SupTree.start_link(topology, reset: reset)
   送らないモジュール（受け取る側に元からあるもの）に移す、がある。
   ハンドオフの大きさは、モジュール 1 つにつき約 260 バイト + strip 後の
   object code、それに topology などで約 400 バイト。
+- **ESP32 では、Zenoh の get が AtomVM のスケジューラを塞ぐ**。zenohex_pico の
+  ESP32 版の get は同期の NIF で、答えが来るか期限が来るまで、呼んだ
+  スケジューラ（ESP32-S3 では 2 本）を 1 本ふさぐ。値が無いだけならすぐ
+  返るが、ネットワークやルーターに問題があると数秒待つことがあり、2 つの
+  プロセス（bns と `MigSVtree.Handoff` など）が同時に待つと AtomVM 全体が
+  止まる。対策は未定（[docs/zenohex_pico_handoff.md](docs/zenohex_pico_handoff.md)
+  の「ESP32 では get がスケジューラを塞ぐ」）。
 - AtomVM の実機での動作は、まだ確かめていない。
 
 ## 既知の制限

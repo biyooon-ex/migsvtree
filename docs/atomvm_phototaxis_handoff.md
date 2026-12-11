@@ -3,14 +3,57 @@
 `~/git/atomvm/atomvm_phototaxis`（M5Stack CoreS3-Lite、AtomVM）に migsvtree 0.2
 を入れ、`Watcher.Sv`（`Watcher.BuzzerWatcher` と `Watcher.LedCounter`）を
 Nerves の phototaxis（`~/git/phototaxis`）や Mac の BEAM との間で引き継げる
-ようにするための引き継ぎ。migsvtree の使い方は migsvtree の README、設計の
-経緯は `docs/zenohex_pico_handoff.md`（以下の「決定 N」はその番号）にある。
+ようにするための引き継ぎ。Nerves の phototaxis で作業するときも、この文書を
+使う（節 5）。migsvtree の使い方は migsvtree の README
+（`~/git/mig/migsvtree/README.md`）、設計の経緯は
+`~/git/mig/migsvtree/docs/zenohex_pico_handoff.md`（以下の「決定 N」はその
+番号）、bns の使い方は `~/git/bns/README.md` にある。
 
 いちばんの注意は **ESP32 が受け取れる値の大きさ（1 つ約 3.9 KB）** で、
 ハンドオフにはワーカーのモジュールが入る。節 3 に、今のコードの大きさと
 小さくする方法の測定をまとめた。
 
 ---
+
+## 0. 始める前に
+
+この文書は、`~/git/atomvm/atomvm_phototaxis` か `~/git/phototaxis` で開いた
+別のセッションが読む前提で書いている。migsvtree のセッションでのやり取りは
+引き継がれないので、必要なことはここと上の 3 つの文書にある。
+
+- **git の commit と push はユーザーが行う**。区切りのよいところで知らせる。
+- **migsvtree の版**: 0.2.0 のタグはまだ無い。`{:migsvtree, github:
+  "biyooon-ex/migsvtree"}`（main、c683f08 以降）か、`path:`
+  （atomvm_phototaxis からは `"../../mig/migsvtree"`、phototaxis からは
+  `"../mig/migsvtree"`）で使う。タグが要るならユーザーに頼む。
+- **bns の版**: `{:bns, github: "biyooon-ex/bns"}`（83efe4e で確認）。
+- **zenohd をどれにするか**（最初に決める。節 2 の表も参照）:
+  - 今の Nerves の phototaxis は `192.168.10.99`、atomvm_phototaxis は
+    `192.168.10.102` を向いている。**両方が同じ zenohd につながる必要がある**。
+  - `192.168.10.99` は RPi2 の Nerves で動く zenohd（`~/git/nerves_zenohd`）。
+    その設定（`rootfs_overlay/etc/zenoh/config.json5`）は **0.1 のまま**
+    （Storage が `Elixir.MigSVtree.Handoff/**` だけで、adminspace の読み出しも
+    無い）。0.2 では `migsvtree/**` と `bns/**` の Storage と、読める
+    adminspace が要る（migsvtree の README「必要なもの」）。
+  - また、その zenohd は zenoh 1.7.1 系（e096c6ba2）から作られている。
+    Zenohex 0.10.2 と zenoh-pico は 1.10.2 で、bns と migsvtree は
+    zenohd 1.10.2 でしか確かめていない。
+  - 最初は Mac の zenohd 1.10.2（Homebrew）に README の設定で立てて確かめ、
+    動いてから RPi2 の zenohd を直す（設定を変え、できれば 1.10.2 で作り
+    直す）のが安全。
+- **進め方の案**:
+  1. zenohd を用意する（上）。
+  2. Watcher のコードを両方で共通にする方法（コピーか、小さな共有パッケージか）
+     を、ユーザーと決める（節 4-1）。
+  3. atomvm_phototaxis を 0.2 にし、**引き継ぎなしで**動かす。bns が
+     `:registered` になる、`MigSVtree.Handoff` が起動する、空きメモリ、を
+     確かめる（節 2、4-2）。
+  4. Nerves の phototaxis を 0.2 にし、共通の Watcher にする（節 5）。
+  5. Mac か Nerves と ESP32 の間で引き継ぐ。大きさの警告が出ないこと、
+     AtomVM で `terminate/2` が呼ばれて状態が引き継がれること、zenohd を
+     止めたときにどれだけ止まるか、を確かめる（節 7）。
+- 見つけた問題や、migsvtree や bns に頼みたいことは、それぞれのリポジトリの
+  `docs/` に引き継ぎ文書を書く（これまでもそうしてきた）。
 
 ## 1. 決まっていること
 
@@ -36,7 +79,7 @@ Nerves の phototaxis（`~/git/phototaxis`）や Mac の BEAM との間で引き
 | bns | `github: "biyooon-ex/bns"`（83efe4e で確認。ESP32 の実機確認済み） | 無し |
 | zenohex_pico | `== 0.1.0-alpha.5`（bns と migsvtree がこれを前提にする） | `0.1.0-alpha.3` |
 | AtomVM のファームウェア | zenoh-pico に修正を当てたもの（`~/git/bns/experiments/atomvm_patched_fw`。bns の README「Notes for ESP32」） | zenohex_pico の release の artifact |
-| zenohd | `migsvtree/**` と `bns/**` の Storage、読み取りのできる adminspace（migsvtree の README「必要なもの」） | `tcp/192.168.10.102:7447` |
+| zenohd | 1.10.2。`migsvtree/**` と `bns/**` の Storage、読み取りのできる adminspace（migsvtree の README「必要なもの」） | `tcp/192.168.10.102:7447`（Nerves の phototaxis は `192.168.10.99`、節 0） |
 
 - 修正前のファームウェアでは、get のたびに約 10 秒でセッションが切られる。
   migsvtree は ESP32 では自分宛てのハンドオフを get のポーリング（既定
@@ -274,5 +317,13 @@ IO.puts(byte_size(:erlang.term_to_binary(bundle)))
 - AtomVM の gen_server が、Supervisor に止められたときに `terminate/2` を
   呼ぶか（呼ばれないと状態が書かれない）。
 - `MigSVtree.Handoff` と Watcher を足したときの ESP32 の空きメモリ。
+- **Zenoh の get が待つ間、アプリがどれだけ止まるか**。ESP32 版の
+  zenohex_pico の get は同期の NIF で、待つ間 AtomVM のスケジューラ（2 本）を
+  1 本ふさぐ。bns と `MigSVtree.Handoff` が同時に待つと、AtomVM 全体が
+  止まる（migsvtree の `docs/zenohex_pico_handoff.md` の「ESP32 では get が
+  スケジューラを塞ぐ」）。確かめ方: ESP32 を動かしたまま zenohd を止める
+  （または Wi-Fi を切る）。そのあいだ LED の表示、照度の監視、ブザーが
+  どれだけ止まるかと、zenohd を戻したあとに元に戻るかを見る。止まるのが
+  問題になるなら、migsvtree と bns の側で対策を決める。
 - 測った大きさは、AtomVM 版のソースを Mac でコンパイルしたもの。共通にした
   コードでは測り直すこと。

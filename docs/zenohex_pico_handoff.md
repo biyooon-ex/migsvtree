@@ -858,8 +858,35 @@ bns 05d0e79）。mix.lock の bns を 05d0e79 に上げた。
     `zenohex_session_get_channel_race{,_jp}.exs` は削除）。中身は「問い合わせが
     0 件の答えで終わると `{:ok, []}` ではなくエラーを返す。チャネルが閉じた
     ときは空でも `{:ok, replies}` を返してほしい（時間切れは今のままでよい）」。
-    競合に見えた理由も書き、毎回新しいキーを使う。zenohex への報告はまだ
-    出していない。
+    競合に見えた理由も書き、毎回新しいキーを使う。
+  - Zenoh 本体との比較（2026-12-11）: Zenoh の Python バインディング
+    （eclipse-zenoh 1.10.2、中は同じ Rust の zenoh 1.10.2）で同じ場合を
+    試した。値の無いキーへの get は、Zenoh
+    では答え無し（`[]`）で、エラーにはならない。`channel is empty and closed`
+    は、終わった問い合わせにもう答えが無いときに、Zenoh の答えのチャネルの
+    `recv()` が出すエラーだった。put の直後の get が空や古い値になるのは
+    Zenoh でも同じ（むしろ多い）。したがって、Zenoh 本体ではなく Zenohex の
+    問題。issue の案と、スクリプトを置いた gist
+    （https://gist.github.com/kikuyuta/258564f6ba4186d21c1790b3f2cad75e、
+    secret）を用意した。issue と gist には、値の無いキーと `@/*/router` の
+    2 つの問い合わせだけを Zenohex と Zenoh で行う短い版
+    （`bug_reports/zenohex_get_no_reply.exs` と `zenoh_get_no_reply.py`）を
+    使う。put の直後の get の場合は、Zenohex に直してほしい点ではなく、
+    本来の課題を見えにくくするので issue から外した（ユーザー判断）。その
+    場合を含む元のスクリプトは、調べた記録として残す。
+  - **zenohex に issue を出した**（2026-12-11、
+    https://github.com/biyooon-ex/zenohex/issues/251 ）。まず issue にし、
+    PR は反応を見てから（直すなら `session.rs`、`querier.rs`、
+    `liveliness.rs` の 3 か所の `&& !replies.is_empty()` を外し、既存の
+    `test "get/3"` の `{:error, _}` を `{:ok, []}` に変える程度）。
+  - **zenohex_pico にも同様の問題がある**: 答え 0 件で問い合わせが終わると、
+    時間切れを待たずにすぐ `{:error, :timeout}` を返す（Unix 版と ESP32 版の
+    `session.c`。Mac の alpha.5 で、時間切れ 3,000 ms に対し 3.3 ms 以内）。
+    本当の時間切れと区別できない。zenohex_pico には、#251 を参照して
+    「zenohex の結論に合わせてほしい」とだけ書く issue にとどめた
+    （ユーザー判断。https://github.com/biyooon-ex/zenohex_pico/issues/27 、
+    2026-12-11）。直すときに get が期限まで待つ（ESP32 では同期の NIF が
+    スケジューラを塞ぐ）ことへの懸念も、深入りせずに書き添えた。
 
 ### bns の ESP32 での確認の受け取り（2026-12-11）
 
@@ -886,6 +913,39 @@ mix.lock の bns を 83efe4e に上げた。
   直し 1 回あたり約 60〜80 バイト減る（漏れか断片化かは未確定）。
   migsvtree の `Handoff` を足した分は、実機で測る（atomvm_phototaxis の
   引き継ぎ文書に書いた）。
+
+### ESP32 では get がスケジューラを塞ぐ（2026-12-11、未確認の懸念）
+
+zenohex_pico の ESP32 版の `session_get` は同期の NIF で（`struct Nif` で
+登録。AtomVM には dirty スケジューラが無い）、答えが来るか期限が来るまで、
+呼んだスケジューラのスレッドを塞ぐ。CoreS3（ESP32-S3）は 2 コアなので
+スケジューラは 2 本。1 本が塞がってもほかのプロセスはもう 1 本で動くが、
+**2 つのプロセスが同時に長く待つと AtomVM 全体が止まる**（期限まで）。
+Unix 版（Mac、Linux）は `ERL_NIF_DIRTY_JOB_IO_BOUND` なので、止まるのは
+呼んだプロセスだけ。
+
+- 待っている間は条件変数で寝ているので CPU は使わず、zenoh-pico の
+  keep-alive など FreeRTOS の別タスクは動く。セッションのロックも外して
+  いるので、ほかのプロセスの put は通る。
+- 値が無いだけなら、今はすぐ（数 ms で）返る。長く待つのは、ネットワークや
+  ルーターに問題があるとき（bns の実機の記録で 2〜6.6 秒。時間切れの設定
+  2 秒を超えたこともある）と、答えない queryable に問い合わせたとき。
+- ESP32 で get するのは、bns（生存確認、名前のレコード、watch のポーリング）
+  と `MigSVtree.Handoff`（受信箱のポーリング: 時間切れ 500 ms、
+  `get_state`: 3,000 ms で固定）。Wi-Fi が不安定だと、2 つが同時に待つことは
+  十分ありうる。そのとき、LED の表示などアプリのプロセスも数秒止まる。
+- 対策の候補（まだ決めていない。実機で確かめてから）:
+  1. ESP32 では get の時間切れを短くする（`get_state` の 3,000 ms を
+     オプションにする、bns の時間切れも見直す）。ただし実機では設定より
+     長くかかった記録があるので、上限は保証されない。
+  2. ESP32 では get を 1 つのプロセスに集めて順番に行う（同時に塞がる
+     スケジューラを 1 本までにする）。bns と migsvtree の両方にかかわる。
+  3. zenohex_pico の get を非同期にしてもらう（NIF はすぐ返り、答えは
+     メッセージで届く）。根本的だが zenohex_pico の大きな変更。
+- zenohex_pico の issue #27 には、「直すときに get でブロックされる、
+  ないしは待ち時間が長くなる可能性を懸念している」とだけ書き添えた。
+- 実機での確かめ方は、atomvm_phototaxis の引き継ぎ文書の「確かめて
+  いないこと」に書いた（ルーターを止めたときにアプリがどれだけ止まるか）。
 
 ### 2026-12-10 の終了時点の状況（再開用のまとめ）
 
