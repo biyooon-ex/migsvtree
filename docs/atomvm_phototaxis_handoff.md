@@ -33,7 +33,7 @@ Nerves の phototaxis（`~/git/phototaxis`）や Mac の BEAM との間で引き
 | もの | 版 | 今の atomvm_phototaxis |
 | --- | --- | --- |
 | migsvtree | 0.2.0（`github: "biyooon-ex/migsvtree"` か `path:`） | 無し |
-| bns | `github: "biyooon-ex/bns"`（05d0e79 で確認） | 無し |
+| bns | `github: "biyooon-ex/bns"`（83efe4e で確認。ESP32 の実機確認済み） | 無し |
 | zenohex_pico | `== 0.1.0-alpha.5`（bns と migsvtree がこれを前提にする） | `0.1.0-alpha.3` |
 | AtomVM のファームウェア | zenoh-pico に修正を当てたもの（`~/git/bns/experiments/atomvm_patched_fw`。bns の README「Notes for ESP32」） | zenohex_pico の release の artifact |
 | zenohd | `migsvtree/**` と `bns/**` の Storage、読み取りのできる adminspace（migsvtree の README「必要なもの」） | `tcp/192.168.10.102:7447` |
@@ -176,6 +176,25 @@ Phototaxis.Supervisor            (:one_for_one)
 - `Phototaxis.Zenoh` は、`init` で Wi-Fi がつながってセッションが開けるまで
   返らないか、開けなければ落ちて起動し直すようにする。bns と
   `MigSVtree.Handoff` は `init` でセッションを取りに来るため。
+- **セッションが落ちると、部分木の全部が起動し直す**（bns が CoreS3 で
+  確かめた。kill から約 60 ms で watch まで戻る）。`Watcher.Migrator` も
+  起動し直すので、`init` で「自分が最初の持ち主ならツリーを起動する」
+  （Nerves 版の `Watcher.initial_owner?/0`）をそのまま書くと、ツリーが
+  よそに移ったあとでも、起動し直しのたびにここでツリーを起動してしまう。
+  起動のときだけ起動する、ツリーが既に動いていれば起動しない（`Watcher.Sv`
+  の登録名で確かめる）などにする。`Watcher.Migrator` がリンクして起動した
+  ツリーは、`Watcher.Migrator` と一緒に止まる（そのとき各ワーカーは
+  `terminate/2` で状態を書く）。
+- 起動し直した watch は Storage にある値を**もう一度知らせる**（bns の
+  ESP32 での確認）。migsvtree の `Handoff` は、受け取ったハンドオフに
+  受け取った印を上書きしているので、起動し直したあとに同じハンドオフを
+  もう一度受け取ることは無い（migsvtree のテストで、Zenohex と ZenohexPico の
+  両方で確かめた）。
+- 空きメモリ: bns の確認では、セッション・bns・watch を動かした状態で
+  約 92,700 バイト。`MigSVtree.Handoff` と Watcher の分はまだ測っていない。
+  また、部分木の起動し直し 1 回あたり約 60〜80 バイトずつ空きが減った
+  （漏れか断片化かは未確定。数百回で数十 KB）。Wi-Fi が不安定でセッションが
+  何度も落ちる使い方では気にしておく。
 - ログを見るには、起動時に `:logger_manager` を起動する（しないと
   `:logger` のログは捨てられる）。既定のレベルは `notice` なので、
   migsvtree の `info`（「took handoff」など）を見るならレベルを下げる。
@@ -252,5 +271,8 @@ IO.puts(byte_size(:erlang.term_to_binary(bundle)))
   どこまで除いているかによる。ESP32 → Nerves は Nerves 側に大きさの上限が
   無いので、送れないことは無い。
 - `:logger` のログが AtomVM でどう出るか（書式の文字列は charlist にしている）。
+- AtomVM の gen_server が、Supervisor に止められたときに `terminate/2` を
+  呼ぶか（呼ばれないと状態が書かれない）。
+- `MigSVtree.Handoff` と Watcher を足したときの ESP32 の空きメモリ。
 - 測った大きさは、AtomVM 版のソースを Mac でコンパイルしたもの。共通にした
   コードでは測り直すこと。

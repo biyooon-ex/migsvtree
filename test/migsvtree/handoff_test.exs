@@ -94,6 +94,28 @@ defmodule MigSVtree.HandoffTest do
       assert {:error, :timeout} = Handoff.await_bundle(key, 300, b.handoff)
     end
 
+    # bns 83efe4e: a watch restarted with its session tells the values in the
+    # storage again. The consumed marker there keeps a restarted Handoff
+    # (whose memory of consumed bundles is gone) from taking a bundle twice.
+    for zenoh <- [Zenohex, ZenohexPico] do
+      test "a bundle is not taken again after the session restarts (#{inspect(zenoh)})" do
+        r = Node.start(:r, zenoh: unquote(zenoh), poll_interval_ms: 100)
+        key = unique_name()
+        receiver = Task.async(fn -> Handoff.await_bundle(key, 5_000, r.handoff) end)
+        assert :ok = Handoff.send_bundle(r.buid, key, [], :once)
+        assert {:ok, %{term: :once}} = Task.await(receiver)
+
+        # Let the marker reach the storage, then kill the session holder so
+        # the one_for_all subtree starts again on a new session.
+        Process.sleep(200)
+        old = Process.whereis(r.handoff)
+        Process.exit(Process.whereis(r.holder), :kill)
+        await_restart(r.handoff, old, 100)
+
+        assert {:error, :timeout} = Handoff.await_bundle(key, 1_000, r.handoff)
+      end
+    end
+
     test "a new bundle under the same key is taken after an old one", %{b: b} do
       key = unique_name()
 
@@ -221,4 +243,13 @@ defmodule MigSVtree.HandoffTest do
   defp unique_name, do: :"handoff_test_#{System.unique_integer([:positive])}"
 
   defp debug_info(binary), do: :beam_lib.chunks(binary, [:debug_info])
+
+  defp await_restart(name, _old, 0), do: flunk("#{inspect(name)} did not restart")
+
+  defp await_restart(name, old, tries) do
+    case Process.whereis(name) do
+      pid when is_pid(pid) and pid != old -> :ok
+      _ -> Process.sleep(50) && await_restart(name, old, tries - 1)
+    end
+  end
 end
