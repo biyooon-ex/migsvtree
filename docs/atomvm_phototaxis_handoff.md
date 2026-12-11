@@ -22,10 +22,10 @@ Nerves の phototaxis（`~/git/phototaxis`）や Mac の BEAM との間で引き
 引き継がれないので、必要なことはここと上の 3 つの文書にある。
 
 - **git の commit と push はユーザーが行う**。区切りのよいところで知らせる。
-- **migsvtree の版**: 0.2.0 のタグはまだ無い。`{:migsvtree, github:
-  "biyooon-ex/migsvtree"}`（main、c683f08 以降）か、`path:`
+- **migsvtree の版**: `{:migsvtree, github: "biyooon-ex/migsvtree",
+  tag: "v0.2.0"}`（ac85af3）。migsvtree を直しながら使うときは `path:`
   （atomvm_phototaxis からは `"../../mig/migsvtree"`、phototaxis からは
-  `"../mig/migsvtree"`）で使う。タグが要るならユーザーに頼む。
+  `"../mig/migsvtree"`）。
 - **bns の版**: `{:bns, github: "biyooon-ex/bns"}`（83efe4e で確認）。
 - **zenohd をどれにするか**（最初に決める。節 2 の表も参照）:
   - 今の Nerves の phototaxis は `192.168.10.99`、atomvm_phototaxis は
@@ -75,7 +75,7 @@ Nerves の phototaxis（`~/git/phototaxis`）や Mac の BEAM との間で引き
 
 | もの | 版 | 今の atomvm_phototaxis |
 | --- | --- | --- |
-| migsvtree | 0.2.0（`github: "biyooon-ex/migsvtree"` か `path:`） | 無し |
+| migsvtree | 0.2.0（`github: "biyooon-ex/migsvtree", tag: "v0.2.0"` か `path:`） | 無し |
 | bns | `github: "biyooon-ex/bns"`（83efe4e で確認。ESP32 の実機確認済み） | 無し |
 | zenohex_pico | `== 0.1.0-alpha.5`（bns と migsvtree がこれを前提にする） | `0.1.0-alpha.3` |
 | AtomVM のファームウェア | zenoh-pico に修正を当てたもの（`~/git/bns/experiments/atomvm_patched_fw`。bns の README「Notes for ESP32」） | zenohex_pico の release の artifact |
