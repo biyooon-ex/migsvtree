@@ -94,6 +94,13 @@ defmodule MigSVtree.SupTreeHandoffTest do
     Supervisor.stop(pid)
   end
 
+  test "migrate_out returns {:error, :not_running} when the tree is not running", %{bar: bar} do
+    sv_name = unique_name()
+
+    assert {:error, :not_running} =
+             SupTree.migrate_out(sv_name, unique_name(), {:supervisor, sv_name, []}, to: bar.blid)
+  end
+
   describe "resolve_destination/1" do
     test "a blid resolves to its buid", %{bar: bar} do
       assert SupTree.resolve_destination(to: bar.blid) == {:ok, bar.buid}

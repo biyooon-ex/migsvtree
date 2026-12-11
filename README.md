@@ -143,6 +143,13 @@ end
     `MigSVtree.Migratable.restore_state(name, default)` で状態を読む。
   - `terminate/2`: `MigSVtree.Migratable.persist_state(name, state)` で状態を
     書く。
+- `restore_state/2` と `persist_state/2` は、`MigSVtree.Handoff` が動いて
+  いないとき（zenohd に届かないコールドブートや、セッションの部分木の
+  再起動中）も落ちない。`restore_state` は既定値を返し、`persist_state` は
+  何もせずに `{:error, :not_running}` を返す。どちらも warning を 1 行出す。
+  そのあいだに起動したワーカーは、Storage の状態ではなく既定値から始まる
+  （状態が巻き戻る）。巻き戻るより落ちるほうがよいワーカーは、`init/1` で
+  `MigSVtree.Handoff.get_state/3` を直接呼ぶ（こちらは `:noproc` で落ちる）。
 
 **ESP32 に送るワーカーは、`use` を使わずに書く**と小さくなる（`use GenServer`
 が足す既定の関数だけで、1 モジュールあたり約 400 バイト）。
@@ -200,7 +207,8 @@ topology = {:supervisor, :afo, [{:worker, MyWorker.child_spec(0)}]}
 - `migrate_out/4` は、宛先を決めて生きていることを bns で確かめ、
   `Supervisor.stop/1` でツリーを止め（各ワーカーが `terminate/2` で状態を
   書く）、topology とワーカーのモジュールを宛先に送り、受け取り側の確認を待つ。
-  宛先が決まらなければ、ツリーを止めずにエラーを返す。
+  宛先が決まらなければ、ツリーを止めずにエラーを返す。ツリーがこの BEAM で
+  動いていなければ、宛先を引く前に `{:error, :not_running}` を返す。
 - `resume/3` は、自分宛てのハンドオフが届くまで待ち、モジュールをロードして
   ツリーを起動する。各ワーカーは `init/1` で状態を読む。ハンドオフが先に
   届いていれば、すぐに受け取る。
@@ -220,8 +228,11 @@ topology = {:supervisor, :afo, [{:worker, MyWorker.child_spec(0)}]}
 自体に失敗したとき（ルーターが答えない `{:error, :no_router}` など）は、bns の
 理由をそのまま返す。こちらは「宛先が無い」ではないので、少し待ってやり直してよい。
 
-両方のノードが同じコードで動き、生きている方が送り手になるような 1 対 1 の
-構成では、`to:` を省けば両方を同じ設定のままにできる。
+`to:` を省けるのは、同じ zenohd に名前を持つ BEAM が 2 つだけのとき
+（自分と相手）に限る。3 つ目（例えば別の実験の CoreS3）がつながると
+`{:error, {:ambiguous, blids}}` になって送れない。同じコードで動く 2 台でも、
+ほかの BEAM が加わりうるなら、宛先をアプリが決めて `to:` に書く（例えば
+ビルド時の設定で、afo は `"bar"`、bar は `"afo"`）。
 
 その他のオプション: `:ack_timeout`（受け取り側の確認を待つ時間。既定
 5000 ms。確認が取れなければ `{:error, :ack_timeout}`。送ったものは残るので、

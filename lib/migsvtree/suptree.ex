@@ -177,6 +177,9 @@ defmodule MigSVtree.SupTree do
   end
 
   # Bns.Lookup の失敗(:no_router など)は「宛先が無い」ではなく、引けなかった。
+  defp running?(pid) when is_pid(pid), do: Process.alive?(pid)
+  defp running?(name) when is_atom(name), do: Process.whereis(name) != nil
+
   defp destination_failure({:no_such_destination, _}), do: ~c"no such destination"
   defp destination_failure(:no_destination), do: ~c"no destination"
   defp destination_failure({:ambiguous, _}), do: ~c"ambiguous destination"
@@ -233,6 +236,10 @@ defmodule MigSVtree.SupTree do
   (supervisorが自分の子の終了を待つ一方、子は自分の呼び出しの返事を待つため)。
   必ずtreeの外側にいるプロセスから呼ぶこと。
 
+  `sv_name` のツリーがこの BEAM で動いていなければ、宛先を引く前に
+  `{:error, :not_running}` を返す（ツリーが出て行ったあとに残っていた
+  `migrate_out` の依頼など）。
+
   `opts` は `put_handoff/3` と同じ(`:to`、`:ack_timeout`、`:handoff`)。
 
   典型的な使い方:
@@ -242,6 +249,12 @@ defmodule MigSVtree.SupTree do
   @spec migrate_out(sv_name :: atom(), key :: term(), topology :: node_spec(), keyword()) ::
           :ok | {:error, term()}
   def migrate_out(sv_name, key, topology, opts \\ []) do
+    if running?(sv_name),
+      do: do_migrate_out(sv_name, key, topology, opts),
+      else: {:error, :not_running}
+  end
+
+  defp do_migrate_out(sv_name, key, topology, opts) do
     case resolve_destination(opts) do
       {:ok, buid} ->
         :ok = Supervisor.stop(sv_name)

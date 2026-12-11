@@ -68,8 +68,19 @@ Nerves の phototaxis（`~/git/phototaxis`）や Mac の BEAM との間で引き
 - **分けて送る仕組み（決定 21）はまだ無い**。ハンドオフは 1 つの値で、
   約 3,950 バイトに収める必要がある。
 - 宛先は bns の名前（blid）。`to:` を省くと、自分以外に名前を持つ BEAM が
-  ちょうど 1 つならそれに送る（決定 10）。phototaxis のように 2 台が同じ
-  コードで動く対称な構成は、`to:` を省けばそのまま書ける。
+  ちょうど 1 つならそれに送る（決定 10）。ただし、atomvm_phototaxis が加わると
+  名前を持つ BEAM は少なくとも 3 つ（afo、bar、cores3）になり、`to:` を省くと
+  `{:error, {:ambiguous, blids}}` になる。実際、phototaxis の実機確認では、
+  同じ zenohd に bns の確認で使った CoreS3 がつながっていて、afo から送れな
+  かった。**どこへ送るかはアプリが決めて `to:` に書く**。phototaxis は
+  `Watcher.migrate_to/0` で決めている（既定は afo → `"bar"`、bar → `"afo"`、
+  ビルド時に `PHOTOTAXIS_MIGRATE_TO` で変えられる）。atomvm_phototaxis も
+  同じ形にする。
+- `MigSVtree.Migratable.restore_state/2` / `persist_state/2` は、
+  `MigSVtree.Handoff` が動いていなくても落ちない（既定値を返す / 何もしない）。
+  phototaxis の `Watcher.State` は要らなくなった。ツリーが動いていないときの
+  `migrate_out/4` は `{:error, :not_running}` を返す。どちらも v0.2.0 の
+  あとに入った（docs/phototaxis_requests_handoff.md）。
 
 ## 2. 依存と前提
 

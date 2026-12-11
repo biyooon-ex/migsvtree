@@ -9,6 +9,9 @@ defmodule MigSVtree.Migratable do
       その結果をstateとして起動する(移行元がなければ単に `default` で起動する)。
     - `terminate/2`: `MigSVtree.Handoff.put_state(name, state)` でstateを保存する。
 
+  `MigSVtree.Handoff` が動いていなければ、どちらも落ちずに、`init/1` は
+  `default` で起動し、`terminate/2` は何も保存しない(`restore_state/2` 参照)。
+
   両方とも `defoverridable` なので、起動/終了時に追加の処理が要るworkerは
   そのまま `init/1`/`terminate/2` を再定義できる(その場合は
   `MigSVtree.Migratable.restore_state/2` / `persist_state/2` を明示的に呼ぶ)。
@@ -53,6 +56,71 @@ defmodule MigSVtree.Migratable do
     end
   end
 
-  def restore_state(name, default_state), do: MigSVtree.Handoff.get_state(name, default_state)
-  def persist_state(name, state), do: MigSVtree.Handoff.put_state(name, state)
+  @doc """
+  `MigSVtree.Handoff.get_state/3` で `name` の状態を取り出す。無ければ `default_state`。
+
+  `MigSVtree.Handoff` が動いていなければ、落ちずに `default_state` を返し、
+  warning を 1 行出す。0.2 では `Handoff` はアプリが開いた Zenoh セッションの上で
+  動くので、zenohd に届かないコールドブートや、セッション・bns・`Handoff` の
+  部分木が起動し直しているあいだは動いていない。そのあいだに起動したワーカーは、
+  Storage にある状態ではなく `default_state` から始まる（状態が巻き戻る）。
+  巻き戻るより落ちるほうがよいワーカーは、`init/1` を上書きして
+  `MigSVtree.Handoff.get_state/3` を直接呼ぶ（こちらは `:noproc` で exit する）。
+  """
+  @spec restore_state(atom(), term()) :: term()
+  def restore_state(name, default_state) do
+    case call_handoff(fn -> MigSVtree.Handoff.get_state(name, default_state) end) do
+      {:not_running, _} ->
+        MigSVtree.Log.warning(
+          ~c"migsvtree: Handoff is not running; ~p starts from its default state",
+          [name]
+        )
+
+        default_state
+
+      {:ok, state} ->
+        state
+    end
+  end
+
+  @doc """
+  `MigSVtree.Handoff.put_state/3` で `name` の状態を保存する。
+
+  `MigSVtree.Handoff` が動いていなければ、何もせずに `{:error, :not_running}` を
+  返し、warning を 1 行出す（`restore_state/2` を参照）。
+  """
+  @spec persist_state(atom(), term()) :: :ok | {:error, term()}
+  def persist_state(name, state) do
+    case call_handoff(fn -> MigSVtree.Handoff.put_state(name, state) end) do
+      {:not_running, _} ->
+        MigSVtree.Log.warning(
+          ~c"migsvtree: Handoff is not running; the state of ~p was not saved",
+          [name]
+        )
+
+        {:error, :not_running}
+
+      {:ok, result} ->
+        result
+    end
+  end
+
+  # `whereis` first, so a cold boot does not go through a failing call. The
+  # `catch` covers `Handoff` stopping between `whereis` and the call. Only
+  # `:noproc` is caught: a timeout or a crash inside `Handoff` still exits.
+  # Elixir's `GenServer.call` exits with `{:noproc, _}` on the BEAM and on
+  # AtomVM; a bare `:noproc` is AtomVM's gen.erl when the process dies during
+  # the call.
+  defp call_handoff(fun) do
+    if Process.whereis(MigSVtree.Handoff) == nil do
+      {:not_running, nil}
+    else
+      try do
+        {:ok, fun.()}
+      catch
+        :exit, {:noproc, _} = reason -> {:not_running, reason}
+        :exit, :noproc -> {:not_running, :noproc}
+      end
+    end
+  end
 end
