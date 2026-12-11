@@ -23,7 +23,7 @@ Nerves の phototaxis（`~/git/phototaxis`）や Mac の BEAM との間で引き
 
 - **git の commit と push はユーザーが行う**。区切りのよいところで知らせる。
 - **migsvtree の版**: `{:migsvtree, github: "biyooon-ex/migsvtree",
-  tag: "v0.2.0"}`（ac85af3）。migsvtree を直しながら使うときは `path:`
+  tag: "v0.2.1"}`。migsvtree を直しながら使うときは `path:`
   （atomvm_phototaxis からは `"../../mig/migsvtree"`、phototaxis からは
   `"../mig/migsvtree"`）。
 - **bns の版**: `{:bns, github: "biyooon-ex/bns"}`（83efe4e で確認）。
@@ -79,14 +79,14 @@ Nerves の phototaxis（`~/git/phototaxis`）や Mac の BEAM との間で引き
 - `MigSVtree.Migratable.restore_state/2` / `persist_state/2` は、
   `MigSVtree.Handoff` が動いていなくても落ちない（既定値を返す / 何もしない）。
   phototaxis の `Watcher.State` は要らなくなった。ツリーが動いていないときの
-  `migrate_out/4` は `{:error, :not_running}` を返す。どちらも v0.2.0 の
-  あとに入った（docs/phototaxis_requests_handoff.md）。
+  `migrate_out/4` は `{:error, :not_running}` を返す。どちらも v0.2.1 で
+  入った（docs/phototaxis_requests_handoff.md）。
 
 ## 2. 依存と前提
 
 | もの | 版 | 今の atomvm_phototaxis |
 | --- | --- | --- |
-| migsvtree | 0.2.0（`github: "biyooon-ex/migsvtree", tag: "v0.2.0"` か `path:`） | 無し |
+| migsvtree | 0.2.1（`github: "biyooon-ex/migsvtree", tag: "v0.2.1"` か `path:`） | 無し |
 | bns | `github: "biyooon-ex/bns"`（83efe4e で確認。ESP32 の実機確認済み） | 無し |
 | zenohex_pico | `== 0.1.0-alpha.5`（bns と migsvtree がこれを前提にする） | `0.1.0-alpha.3` |
 | AtomVM のファームウェア | zenoh-pico に修正を当てたもの（`~/git/bns/experiments/atomvm_patched_fw`。bns の README「Notes for ESP32」） | zenohex_pico の release の artifact |

@@ -162,5 +162,5 @@ phototaxis のセッション向けのメモ。
 - テスト: `test/migsvtree/migratable_without_handoff_test.exs`（zenohd 不要）と、
   `sup_tree_handoff_test.exs` の `migrate_out` のテストを足した。全体で
   65 件が通る。足したテストは、ライブラリの変更を外すと 3 件とも落ちる。
-- 取り込み方: このあとユーザーが commit し、タグ（v0.2.1 の予定）を付ける。
+- 取り込み方: このあとユーザーが commit し、タグ v0.2.1 を付ける。
   phototaxis の deps をそのタグに変える。
