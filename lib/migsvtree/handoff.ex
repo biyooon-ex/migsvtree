@@ -639,11 +639,18 @@ defmodule MigSVtree.Handoff do
   end
 
   # AtomVM has no :beam_lib; its modules are already small (decision 23).
+  #
+  # :beam_lib.strip/1 gzips its result. The BEAM's :code.load_binary/3 takes
+  # that, but AtomVM's does not check for the "FOR1" header and fails with
+  # "Cannot allocate memory while loading module", and AtomVM has no
+  # :zlib.gunzip/1 to undo it on the receiving side. So it is undone here,
+  # whatever the destination.
   defp strip(binary) do
     if :erlang.system_info(:machine) == ~c"ATOM" do
       binary
     else
       case :beam_lib.strip(binary) do
+        {:ok, {_module, <<0x1F, 0x8B, _::binary>> = gzipped}} -> :zlib.gunzip(gzipped)
         {:ok, {_module, stripped}} -> stripped
         _ -> binary
       end

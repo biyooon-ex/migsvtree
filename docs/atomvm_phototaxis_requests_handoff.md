@@ -224,3 +224,179 @@ atomvm_phototaxis のセッション向けのメモ。
   起きないので、テストでは確かめられない。
 - 取り込み方: このあとユーザーが commit し、タグ v0.2.2 を付ける。
   atomvm_phototaxis の deps をそのタグに変える。
+
+---
+
+## atomvm_phototaxis からの追加の依頼（2026-12-12、v0.2.2 適用後）
+
+v0.2.2 に上げて実機で再テストした。CoreS3 → bar（節 1 で落ちていた方向）は
+直って、クラッシュなく `Watcher.sv` が bar に渡った。続けて bar → CoreS3
+（戻り）を試したところ、**今度は受け取る側の CoreS3 で、別の原因で必ず
+落ちる**ことが分かった。原因は今回も migsvtree 側にある。
+
+### 今の振る舞い
+
+bar が `Watcher.sv` を migrate_out し、CoreS3 の
+`MigSVtree.SupTree.await_handoff/3` がハンドオフを受け取った直後、
+`Enum.each` で各モジュールを `:code.load_binary/3` しているところで落ちる。
+
+実機のシリアル出力:
+
+```text
+[info] migsvtree: took handoff .../watcher from 99bab688-...
+Cannot allocate memory while loading module (line: 894).
+Error: Failed to populate atoms table: .../module.c:1129.
+```
+
+最初は「空きメモリ不足か断片化」を疑ったが、空きヒープを読む診断
+（`:erlang.system_info(:esp32_free_heap_size)` など）を atomvm_phototaxis
+に足して直前の値を見たところ、**crash の直前は free=50,836 bytes、
+largest_block=27,648 bytes と十分空きがあった**。空き容量の問題ではない。
+
+### 原因
+
+`object_code_map/1` の `binary = strip(binary)`（`lib/migsvtree/handoff.ex`
+の `strip/1`）で、送信元が AtomVM でないとき（今回は bar）に呼んでいる
+`:beam_lib.strip/1` が、**出力を必ず gzip 圧縮する**（OTP の
+`beam_lib.erl`、`strip_file/2` → `compress/1` → `zlib:gzip/1`。OTP 27・28
+共通で、新しい変更ではない）。
+
+標準の BEAM の `:code.load_binary/3` はこの gzip 圧縮済みバイナリを
+**透過的に解凍して読み込める**（Mac の host BEAM で直接確認済み:
+`:beam_lib.strip/1` の出力をそのまま `:code.load_binary/3` に渡すと
+`{:module, ...}` で成功した）。
+
+しかし AtomVM の `:code.load_binary/3`（`module_new_from_iff_binary`、
+`module.c:1107`）は、`"FOR1"` マジックの検証（`iff_is_valid_beam`）を
+一切呼ばずに、渡されたバイナリのオフセットを直接読みに行く。gzip 圧縮
+済みバイナリ（先頭が `"FOR1"` ではなく `0x1F 0x8B`）を渡すと、gzip の
+ヘッダ部分をでたらめな「アトムテーブルのチャンク」として解釈し、
+でたらめに巨大な `atoms_count` を読み取って `calloc(atoms_count + 1,
+sizeof(int))`（`module.c:894`）が失敗する。これが今回の
+`Cannot allocate memory while loading module` の実体で、空きメモリの
+量とは無関係に、**bar のような AtomVM 以外から送られたモジュールは
+CoreS3 側で必ず落ちる**。
+
+AtomVM 本体の issue/PR は探したが、この件(gzip 圧縮済みバイナリを
+`code:load_binary/3` に渡した場合の挙動)を指すものは見つからなかった。
+`iff_is_valid_beam` は `generic_unix`/`emscripten` の起動時ロード経路
+でしか呼ばれておらず、`:code.load_binary/3` のNIF経路には無い、という
+ところまでは確認した。atomvm_phototaxis のユーザーが別途 AtomVM 本体に
+防御的な Issue を立てる予定だが、**migsvtree 側の直しは AtomVM の対応を
+待たずに独立して可能**。
+
+### 依頼
+
+`strip/1` の、送信元が AtomVM でないときの分岐で、`:beam_lib.strip/1`
+のあとに `:zlib.gunzip/1` を呼んで、gzip 圧縮を元に戻してから送ってほしい。
+
+```elixir
+defp strip(binary) do
+  if :erlang.system_info(:machine) == ~c"ATOM" do
+    binary
+  else
+    case :beam_lib.strip(binary) do
+      {:ok, {_module, stripped}} -> :zlib.gunzip(stripped)  # 追加
+      _ -> binary
+    end
+  end
+end
+```
+
+動作確認済み: `:zlib.gunzip/1` を通すと先頭が `"FOR1"` に戻り、Mac の
+host BEAM でも AtomVM でも読み込める形になる。
+
+### 気をつけてほしいこと
+
+- 宛先が AtomVM かどうかを `strip/1` は見ていない（見るには宛先解決を
+  この時点に持ってくる必要があり、もっと大きな作り直しになる）。なので
+  この直しは宛先を問わず常に解凍することになり、Nerves 同士の送受信でも
+  今まであった gzip の圧縮効果（約 30〜50%）が無くなる。今回計測した
+  `Elixir.Watcher.BuzzerWatcher.beam` では、圧縮後 1,358 bytes →
+  解凍後 2,064 bytes。
+- バンドルが大きくなる分、`warn_if_large/2` の 3,900 bytes 判定に今まで
+  引っかからなかった組み合わせが新たに引っかかる可能性がある。
+
+### 参考: 診断用に atomvm_phototaxis に足したコード
+
+`lib/atomvm_phototaxis.ex` の status 行に、ESP32 の空きヒープ診断を
+3 つ足した（`:erlang.system_info/1`）。migsvtree のコードではないので
+対応は不要だが、次に似た調査をするときの参考に:
+
+```elixir
+:erlang.system_info(:esp32_free_heap_size)
+:erlang.system_info(:esp32_largest_free_block)
+:erlang.system_info(:esp32_minimum_free_size)
+```
+
+### 現在のボードの状態
+
+今回の bar → CoreS3 の失敗のあと、**bar・CoreS3 のどちらにも
+`Watcher.sv` が無い**（bar は migrate_out の中で自分の分をすでに停止、
+CoreS3 は受け取ったバンドルのロード中に落ちたので届かなかった）。
+`:one_for_all` の部分木は両方とも自己修復していて（bns は再登録済み）、
+修正後の再テストに支障はない。
+
+---
+
+## migsvtree 側の対応（2026-12-12、v0.2.3）
+
+atomvm_phototaxis のセッション向けのメモ。
+
+### gzip の直し（依頼どおり）
+
+- `lib/migsvtree/handoff.ex` の `strip/1` で、送る側が BEAM のとき、
+  `:beam_lib.strip/1` の出力が gzip（先頭が `1F 8B`）なら `:zlib.gunzip/1` で
+  解いてから送るようにした。宛先が何かは見ていない（常に解く）。
+- 受け取る側で解く案は採れない。AtomVM の `zlib` には `compress/1` しか無く、
+  `gunzip/1` が無い（パッチ済みファームウェアの `libs/estdlib/src/zlib.erl`）。
+- 原因の見立ては、手元でも確かめた（OTP 29 で `:beam_lib.strip/1` の出力の
+  先頭は `1F 8B`、`:zlib.gunzip/1` で `"FOR1"` に戻る）。
+- テスト: `handoff_test.exs` の、バンドルを送るテストに「送ったモジュールが
+  `"FOR1"` で始まる」ことを足した。全体で 66 件が通る。直しを外すと落ちる。
+- 振る舞いの変化: Nerves 同士でもモジュールは圧縮されずに送られる。Nerves 側に
+  大きさの上限は無いので困らない。キーの接頭辞（`migsvtree/v0.2`）は
+  変わらず、v0.2.1・v0.2.2 とも、どちら向きでもやり取りできる。ただし
+  **v0.2.2 以前の BEAM から CoreS3 へ送ると今までどおり落ちる**ので、bar も
+  v0.2.3 に上げる必要がある。
+
+### ハンドオフの大きさ：bar → CoreS3 は、今度は大きさで届かない
+
+**この件は、いったん atomvm_phototaxis 側に預ける（ユーザー判断）。**
+
+gzip を解くとモジュールは 5 割ほど大きくなる。bar のビルド
+（`~/git/phototaxis/_build/bbb_dev/lib/phototaxis_watcher/ebin`）で測った:
+
+| | BuzzerWatcher | LedCounter | ハンドオフ全体（見積もり） |
+| --- | --- | --- | --- |
+| v0.2.2 まで（gzip のまま） | 1,358 | 1,222 | 約 3,219 |
+| v0.2.3（gzip を解く） | 2,064 | 1,904 | **約 4,607** |
+
+（ハンドオフ全体は、似た形の仮の topology で見積もった。実際の
+`Watcher.topology/0` とは数十バイト違いうる。`docs/atomvm_phototaxis_handoff.md`
+節 6 のスクリプトも gzip を解く形に直したので、それで測り直せる。）
+
+ZenohexPico が受け取れるのは 1 つの値で約 3,900 バイトまで
+（`Z_FRAG_MAX_SIZE` 4096）。超えると、CoreS3 の get は何も返さない
+（エラーにもならない）。つまり **v0.2.3 でも bar → CoreS3 は届かない**。
+送る側（bar）のログには migsvtree の「ZenohexPico cannot receive more than
+about ...」の警告が出る。送る側はツリーを止めたあとなので、bar にもツリーは
+残らない。
+
+- 残っている部分は、もうほとんど削れない。strip 後のモジュールは
+  `Line`、`Type`、`AtU8`、`Code`、`StrT`、`ImpT`、`ExpT`、（`FunT`）、`LitT` で、
+  削れる `Line` と `Type` を除いても 2 つで約 200 バイトしか減らない。
+- migsvtree の方針は「ツリーをモジュールごと送る」ことで、モジュールを
+  送らない選択肢は作らない（決定 23 でも採らなかった案）。
+- migsvtree 側の本来の対処は、大きな値を分けて送る仕組み（決定 21）。
+  ただし、送る形が変わって v0.2 と互換でなくなるので 0.3 になり、まだ
+  いつ入れるかは決めていない。
+- atomvm_phototaxis 側でできそうなこと（判断は任せる）: ワーカーを小さく
+  する（`@compile :no_line_info`、処理を減らす）、送るツリーを分ける、
+  CoreS3 → bar の向きだけを先に確かめる、など。どれを採るかはそちらで
+  決めてほしい。
+
+### 取り込み方
+
+このあとユーザーが commit し、タグ v0.2.3 を付ける。atomvm_phototaxis と
+phototaxis（bar）の deps をそのタグに変える。

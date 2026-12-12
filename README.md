@@ -308,6 +308,11 @@ MigSVtree.SupTree.start_link(topology, reset: reset)
   要る（2026 年 10 月ごろの互換性の修正以降。決定 13）。
 - AtomVM には `:code.purge/1` が無いので、モジュールのロードの前に purge
   しない。
+- AtomVM の `:code.load_binary/3` は gzip で圧縮したモジュールを読めない
+  （BEAM は読める）。`:beam_lib.strip/1` の出力は gzip で圧縮されているので、
+  BEAM から送るときは解いてから送る（v0.2.3 から。v0.2.2 までは、BEAM から
+  ESP32 に送ったモジュールのロードで必ず落ちていた）。AtomVM には
+  `:zlib.gunzip/1` が無く、受け取る側では解けない。
 - ESP32 では自分宛てのハンドオフをポーリング（既定 1000 ms ごとの get）で
   待つ。そのため、zenoh-pico に修正を当てた AtomVM のファームウェアが要る
   （bns の README の「Notes for ESP32」）。
@@ -318,7 +323,10 @@ MigSVtree.SupTree.start_link(topology, reset: reset)
   `@compile :no_line_info`（行番号の情報を除く）、ワーカーの中の大きな処理を
   送らないモジュール（受け取る側に元からあるもの）に移す、がある。
   ハンドオフの大きさは、モジュール 1 つにつき約 230 バイト + strip 後の
-  object code、それに topology などで約 400 バイト。
+  object code（gzip で圧縮しない大きさ）、それに topology などで約 400 バイト。
+  圧縮しないので、BEAM から送るモジュールは v0.2.2 までの見積もりより
+  5 割ほど大きい。上限（約 3.9 KB）を超えるハンドオフは、分けて送る仕組み
+  （決定 21）ができるまで ESP32 では受け取れない。
 - **ESP32 では、Zenoh の get が AtomVM のスケジューラを塞ぐ**。zenohex_pico の
   ESP32 版の get は同期の NIF で、答えが来るか期限が来るまで、呼んだ
   スケジューラ（ESP32-S3 では 2 本）を 1 本ふさぐ。値が無いだけならすぐ
@@ -332,7 +340,9 @@ MigSVtree.SupTree.start_link(topology, reset: reset)
   引数や状況によって AtomVM で振る舞いが違うものは見つけられない。実際、
   v0.2.1 までは AtomVM からの `migrate_out` が `__info__(:md5)` の `badarg`
   で必ず落ちていた（v0.2.2 で直した。atomvm_phototaxis の実機確認で
-  見つかった）。AtomVM の `generic_unix` 版で送受信を通すテストは、まだ無い。
+  見つかった）。v0.2.2 までは、BEAM から送ったモジュールを ESP32 が
+  ロードするところでも必ず落ちていた（gzip。v0.2.3 で直した）。AtomVM の
+  `generic_unix` 版で送受信を通すテストは、まだ無い。
 
 ## 既知の制限
 

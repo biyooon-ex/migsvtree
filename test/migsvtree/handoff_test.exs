@@ -73,6 +73,10 @@ defmodule MigSVtree.HandoffTest do
                Enum.sort([MigSVtree.SupTree, MigSVtree.SmallSV])
 
       assert Enum.all?(bundle.modules, &is_binary(&1.binary))
+
+      # Not gzipped (as :beam_lib.strip/1 leaves it): AtomVM loads only a
+      # plain "FOR1" binary.
+      assert Enum.all?(bundle.modules, &match?(<<"FOR1", _::binary>>, &1.binary))
     end
 
     test "a bundle that arrived before anyone waited is taken when awaited", %{b: b} do
