@@ -400,3 +400,51 @@ about ...」の警告が出る。送る側はツリーを止めたあとなの�
 
 このあとユーザーが commit し、タグ v0.2.3 を付ける。atomvm_phototaxis と
 phototaxis（bar）の deps をそのタグに変える。
+
+---
+
+## 4. 結果（2026-12-12、v0.2.3 + FRAG_MAX_SIZE 8192）：CoreS3 ⇄ bar の往復が通った
+
+atomvm_phototaxis 側で、大きさの件は「ツリーを分ける」ではなく
+**ZenohexPico の受信上限を上げる**方を採った。`Z_FRAG_MAX_SIZE` は
+zenoh-pico の CMake キャッシュ変数（既定 4096、
+`cmake/feature_config.cmake`）で、ファームウェアのビルド時に
+`-DFRAG_MAX_SIZE=8192` を渡すだけで上げられた（受信側の defrag バッファは
+フラグメントを最初に受けたときに 1 回だけ確保されるので、空きヒープへの
+影響は一時的）。ビルドし直して CoreS3 に書き込み、往復とも確かめた:
+
+- `cores3 → bar`: 変わらず通る。
+- `bar → CoreS3`: **通った**。`Watcher.sv resumed from a peer` まで到達、
+  クラッシュなし。
+
+途中、別の見落としで 1 回落ち直したので記録しておく。migsvtree は
+atomvm_phototaxis と phototaxis（bar）の両方が別々に依存しているので、
+**v0.2.3 への deps 更新は両方で必要**。atomvm_phototaxis だけ上げて
+bar を v0.2.1 のままにしたまま試したところ、bar 側の `strip/1` が
+gunzip せずに送るままで、前と同じ `Cannot allocate memory while loading
+module` で落ちた。bar の deps も v0.2.3 に上げ、ビルドし直してから
+初めて通った。
+
+---
+
+## 5. 続報（2026-12-12）：往復を繰り返すと ESP32 のヒープが断片化し、まれに落ちる
+
+上の往復が通ったあと、さらに何度か往復させたところ、2〜3 往復に 1 回ほど
+`MigSVtree.Handoff`（バンドルを送った側）か `await_handoff` の待ち受け
+プロセスが `out_of_memory` で落ちることが分かった。詳しい原因と計測は
+`docs/atomvm_phototaxis_handoff.md` 節 7 に書いた。要点だけ:
+
+- `free`（空き合計）は毎回 40〜50KB 台に戻るのに、
+  `:erlang.system_info(:esp32_largest_free_block)`（最大の連続空きブロック）
+  は往復ごとに縮んでいく（31,744 → … → 7,168 バイトまで観測）。
+- これは ESP-IDF の生の C ヒープ（malloc 領域）の断片化で、AtomVM 自身の
+  per-process term ヒープのコピー GC では直らない（GC が圧縮するのは
+  各プロセス自身のヒープの中だけで、そのヒープ自体やモジュール・バンドルの
+  refc バイナリは、生の C ヒープから直接 `malloc`／`realloc` している）。
+- `Z_FRAG_MAX_SIZE`（節 4）を 8192 から 6144 に下げて空きの余裕を少し
+  増やしてみたが、クラッシュ自体は再発した（被害は多少小さく、今回は
+  ESP32 の完全リブートまでは行かなかった）。
+
+migsvtree 側にこれで新たに依頼したいことは今のところ無い（コードの
+バグではなく、ESP32 側のメモリ事情）。atomvm_phototaxis 側でも未解決。
+次に戻ってくるときの足がかりとして記録だけ残す。

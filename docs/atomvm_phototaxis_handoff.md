@@ -317,26 +317,51 @@ IO.puts(byte_size(:erlang.term_to_binary(bundle)))
 
 ## 7. 確かめていないこと
 
-- migsvtree と bns を AtomVM の実機で動かすこと（migsvtree のテストは Mac の
-  ZenohexPico で通している）。migsvtree が直接呼ぶ関数は AtomVM の
+- ~~migsvtree と bns を AtomVM の実機で動かすこと~~ → **確かめた
+  （2026-12-12）**。CoreS3 ⇄ bar の往復を実機で通した
+  （docs/atomvm_phototaxis_requests_handoff.md 節 4）。migsvtree のテストは
+  Mac の ZenohexPico で通している。migsvtree が直接呼ぶ関数は AtomVM の
   `funcs.txt` にあることを確かめた（migsvtree の `docs/zenohex_pico_handoff.md`
   の「実装の進み具合」）。ただしこれは関数の有無だけで、引数によって AtomVM で
   落ちるものは見つけられない。v0.2.1 までは、送る側の `__info__(:md5)` が
   AtomVM で `badarg` になり、`migrate_out` が必ず落ちていた（v0.2.2 で直した。
   docs/atomvm_phototaxis_requests_handoff.md）。
-- Nerves や Mac でコンパイルし strip したモジュールを、AtomVM で
-  `:code.load_binary/3` すること。v0.2.2 までは `:beam_lib.strip/1` が gzip で
-  圧縮したまま送っていて、CoreS3 のロードで必ず落ちた（v0.2.3 で解いて送る
-  ようにした）。解いたものが AtomVM で読めることは、まだ実機で確かめていない。
-  また解くと大きくなり、Watcher の 2 つを含むハンドオフは約 4,600 バイトと
-  ESP32 の上限を超える（docs/atomvm_phototaxis_requests_handoff.md）。
+- ~~Nerves や Mac でコンパイルし strip したモジュールを、AtomVM で
+  `:code.load_binary/3` すること~~ → **確かめた（2026-12-12）**。v0.2.3 で
+  gzip を解いて送るようにしたところ、CoreS3 で読めた
+  （docs/atomvm_phototaxis_requests_handoff.md 節 4）。解くとモジュールが
+  大きくなり、Watcher の 2 つを含むハンドオフが約 4,683 バイトになって
+  ZenohexPico（CoreS3）の受信上限（既定 4,096 バイト）を超える点は、
+  atomvm_phototaxis 側のファームウェアで `Z_FRAG_MAX_SIZE` を上げて対処した
+  （6,144 バイト。8,192 まで上げたこともあったが、このバッファは
+  トランスポートが続く間ずっと確保されたままなので、必要な大きさぎりぎりに
+  絞るほうが空きヒープの余裕を残せる）。
 - ESP32 から送ったモジュール（strip しない）の大きさ。AtomVM の packbeam が
   どこまで除いているかによる。ESP32 → Nerves は Nerves 側に大きさの上限が
   無いので、送れないことは無い。
 - `:logger` のログが AtomVM でどう出るか（書式の文字列は charlist にしている）。
 - AtomVM の gen_server が、Supervisor に止められたときに `terminate/2` を
   呼ぶか（呼ばれないと状態が書かれない）。
-- `MigSVtree.Handoff` と Watcher を足したときの ESP32 の空きメモリ。
+- ~~`MigSVtree.Handoff` と Watcher を足したときの ESP32 の空きメモリ~~ →
+  **一部確かめた、未解決（2026-12-12）**。CoreS3 ⇄ bar の往復を繰り返すと、
+  `:erlang.system_info(:esp32_largest_free_block)` で見える最大の連続空き
+  ブロックが往復ごとに縮んでいった（31,744 → 29,696 → 27,648 → … →
+  7,168 バイトまで観測）。`free`（合計の空き）は毎回 40〜50KB 台まで戻るので、
+  これは合計量の不足ではなく **ESP-IDF の生の malloc 領域（ESP32 の
+  heap_caps）の断片化**。AtomVM 自身の per-process term ヒープはコピー GC で
+  圧縮されるが、そのヒープ自体のメモリは `memory.c` の
+  `memory_realloc_heap_root` が `realloc` で、数百バイトを超える refc
+  バイナリは `refc_binary.c` の `refc_binary_create` が `malloc` で、
+  それぞれ生の C ヒープから直接取る。ESP-IDF 側のアロケータは隣接する
+  空きブロックの結合はするが、生きているブロックを動かしての圧縮はしない。
+  断片化が進んだ状態で `MigSVtree.Handoff` や `await_handoff` の待ち受け
+  プロセスが大きな連続領域を必要とすると `out_of_memory` で落ち、まれに
+  ESP32 全体の `abort()`／再起動まで連鎖した（2〜3 往復に 1 回程度の
+  頻度で発生、確率的）。`Z_FRAG_MAX_SIZE`（上記）を大きくするとこの
+  バッファ自体が空きプールを恒久的に削るので悪化方向、小さくすると
+  多少の余裕は増えるが根本原因（毎回のハンドオフでサイズの異なる
+  バイナリを確保・解放すること自体）は直らない。atomvm_phototaxis 側でも
+  まだ対処していない。
 - **Zenoh の get が待つ間、アプリがどれだけ止まるか**。ESP32 版の
   zenohex_pico の get は同期の NIF で、待つ間 AtomVM のスケジューラ（2 本）を
   1 本ふさぐ。bns と `MigSVtree.Handoff` が同時に待つと、AtomVM 全体が
