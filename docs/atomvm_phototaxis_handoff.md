@@ -23,7 +23,7 @@ Nerves の phototaxis（`~/git/phototaxis`）や Mac の BEAM との間で引き
 
 - **git の commit と push はユーザーが行う**。区切りのよいところで知らせる。
 - **migsvtree の版**: `{:migsvtree, github: "biyooon-ex/migsvtree",
-  tag: "v0.2.1"}`。migsvtree を直しながら使うときは `path:`
+  tag: "v0.2.2"}`。migsvtree を直しながら使うときは `path:`
   （atomvm_phototaxis からは `"../../mig/migsvtree"`、phototaxis からは
   `"../mig/migsvtree"`）。
 - **bns の版**: `{:bns, github: "biyooon-ex/bns"}`（83efe4e で確認）。
@@ -86,7 +86,7 @@ Nerves の phototaxis（`~/git/phototaxis`）や Mac の BEAM との間で引き
 
 | もの | 版 | 今の atomvm_phototaxis |
 | --- | --- | --- |
-| migsvtree | 0.2.1（`github: "biyooon-ex/migsvtree", tag: "v0.2.1"` か `path:`） | 無し |
+| migsvtree | 0.2.2（`github: "biyooon-ex/migsvtree", tag: "v0.2.2"` か `path:`） | 無し |
 | bns | `github: "biyooon-ex/bns"`（83efe4e で確認。ESP32 の実機確認済み） | 無し |
 | zenohex_pico | `== 0.1.0-alpha.5`（bns と migsvtree がこれを前提にする） | `0.1.0-alpha.3` |
 | AtomVM のファームウェア | zenoh-pico に修正を当てたもの（`~/git/bns/experiments/atomvm_patched_fw`。bns の README「Notes for ESP32」） | zenohex_pico の release の artifact |
@@ -120,7 +120,7 @@ Nerves の phototaxis（`~/git/phototaxis`）や Mac の BEAM との間で引き
 ### ハンドオフの大きさの内訳
 - 約 400 バイト: topology と、ハンドオフの ID・送り手などの固定の部分
   （phototaxis の topology で測った値）。
-- モジュール 1 つにつき約 260 バイト + strip 後の object code。
+- モジュール 1 つにつき約 230 バイト + strip 後の object code。
 - BEAM（Nerves、Mac）から送るときは `:beam_lib.strip/1` でデバッグ情報などを
   除く。AtomVM から送るときは除かない（AtomVM に `:beam_lib` が無い。
   packbeam がどこまで除いているかは未確認）。
@@ -303,7 +303,7 @@ maps =
   for m <- mods do
     {:ok, {mod, s}} = :beam_lib.strip(File.read!(Path.join(dir, "Elixir.#{m}.beam")))
     %{module: mod, binary: s, filename: ~c"Elixir.#{m}.beam",
-      version: :crypto.strong_rand_bytes(16), hash: :crypto.hash(:sha256, s)}
+      hash: :crypto.hash(:sha256, s)}
   end
 
 bundle = %{handoff_id: String.duplicate("a", 16), from: String.duplicate("b", 36),
@@ -318,7 +318,10 @@ IO.puts(byte_size(:erlang.term_to_binary(bundle)))
 - migsvtree と bns を AtomVM の実機で動かすこと（migsvtree のテストは Mac の
   ZenohexPico で通している）。migsvtree が直接呼ぶ関数は AtomVM の
   `funcs.txt` にあることを確かめた（migsvtree の `docs/zenohex_pico_handoff.md`
-  の「実装の進み具合」）。
+  の「実装の進み具合」）。ただしこれは関数の有無だけで、引数によって AtomVM で
+  落ちるものは見つけられない。v0.2.1 までは、送る側の `__info__(:md5)` が
+  AtomVM で `badarg` になり、`migrate_out` が必ず落ちていた（v0.2.2 で直した。
+  docs/atomvm_phototaxis_requests_handoff.md）。
 - Nerves や Mac でコンパイルし strip したモジュールを、AtomVM で
   `:code.load_binary/3` すること。
 - ESP32 から送ったモジュール（strip しない）の大きさ。AtomVM の packbeam が

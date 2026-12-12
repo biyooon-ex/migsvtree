@@ -85,7 +85,6 @@ defmodule MigSVtree.Handoff do
               module: module(),
               binary: binary(),
               filename: charlist() | binary(),
-              version: term(),
               hash: binary()
             }
           ],
@@ -582,7 +581,7 @@ defmodule MigSVtree.Handoff do
   defp object_code_maps(modules) do
     Enum.reduce(modules, {:ok, []}, fn
       module, {:ok, acc} ->
-        case object_code_map(module) do
+        case safe_object_code_map(module) do
           {:ok, map} -> {:ok, [map | acc]}
           {:error, reason} -> {:error, {module, reason}}
         end
@@ -609,6 +608,15 @@ defmodule MigSVtree.Handoff do
     :ok
   end
 
+  # This runs inside the Handoff process. An exception here would take down
+  # Handoff and, with it, the one_for_all subtree that holds the session, so
+  # it becomes an error for the caller instead.
+  defp safe_object_code_map(module) do
+    object_code_map(module)
+  catch
+    kind, reason -> {:error, {kind, reason}}
+  end
+
   defp object_code_map(module) do
     case :code.get_object_code(module) do
       {^module, binary, filename} ->
@@ -619,7 +627,9 @@ defmodule MigSVtree.Handoff do
            module: module,
            binary: binary,
            filename: :filename.basename(filename),
-           version: apply(module, :__info__, [:md5]),
+           # No `__info__(:md5)`: AtomVM's get_module_info/2 raises badarg
+           # for :md5 (it knows only :module, :attributes, :compile and
+           # :exports), so sending from AtomVM always crashed here.
            hash: :crypto.hash(:sha256, binary)
          }}
 

@@ -188,6 +188,20 @@ defmodule MigSVtree.HandoffTest do
                  nil
                )
     end
+
+    test "send_bundle reports an exception while building the bundle and Handoff stays up" do
+      handoff = Process.whereis(Handoff)
+
+      assert {:error, {"not a module", {:error, _}}} =
+               Handoff.send_bundle(
+                 "00000000-0000-0000-0000-000000000000",
+                 :k,
+                 ["not a module"],
+                 nil
+               )
+
+      assert Process.whereis(Handoff) == handoff
+    end
   end
 
   describe "on ZenohexPico (polling)" do

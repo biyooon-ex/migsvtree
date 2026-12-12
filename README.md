@@ -300,7 +300,10 @@ MigSVtree.SupTree.start_link(topology, reset: reset)
   （`require Logger` して `Logger.info` などを呼ぶと `Logger.__should_log__/2`
   などの呼び出しが入る）、`String`、`Regex` は AtomVM に無い。ログは
   `:logger` を直接呼ぶ。AtomVM に有る関数の一覧は、exatomvm の deps の
-  `atomvm/priv/funcs.txt` にある。
+  `atomvm/priv/funcs.txt` にある。ただし一覧に有っても、引数によっては
+  AtomVM で落ちる関数がある（例えば `erlang:get_module_info/2` は
+  `:module`・`:attributes`・`:compile`・`:exports` 以外のキーで `badarg`。
+  `Module.__info__(:md5)` もこれで落ちる）。
 - OTP でコンパイルしたモジュールを AtomVM でロードするには、新しい AtomVM が
   要る（2026 年 10 月ごろの互換性の修正以降。決定 13）。
 - AtomVM には `:code.purge/1` が無いので、モジュールのロードの前に purge
@@ -314,7 +317,7 @@ MigSVtree.SupTree.start_link(topology, reset: reset)
 - 送るワーカーを小さくする方法は「ワーカーの書き方」。ほかに
   `@compile :no_line_info`（行番号の情報を除く）、ワーカーの中の大きな処理を
   送らないモジュール（受け取る側に元からあるもの）に移す、がある。
-  ハンドオフの大きさは、モジュール 1 つにつき約 260 バイト + strip 後の
+  ハンドオフの大きさは、モジュール 1 つにつき約 230 バイト + strip 後の
   object code、それに topology などで約 400 バイト。
 - **ESP32 では、Zenoh の get が AtomVM のスケジューラを塞ぐ**。zenohex_pico の
   ESP32 版の get は同期の NIF で、答えが来るか期限が来るまで、呼んだ
@@ -323,7 +326,13 @@ MigSVtree.SupTree.start_link(topology, reset: reset)
   プロセス（bns と `MigSVtree.Handoff` など）が同時に待つと AtomVM 全体が
   止まる。対策は未定（[docs/zenohex_pico_handoff.md](docs/zenohex_pico_handoff.md)
   の「ESP32 では get がスケジューラを塞ぐ」）。
-- AtomVM の実機での動作は、まだ確かめていない。
+- AtomVM での動作は、ほとんど確かめていない。テストはすべて Mac の BEAM で
+  走り（ZenohexPico も Mac の Unix 版）、AtomVM 向けの確認は、呼ぶ関数が
+  `funcs.txt` に有るかを突き合わせただけである。そのため、関数は有るが
+  引数や状況によって AtomVM で振る舞いが違うものは見つけられない。実際、
+  v0.2.1 までは AtomVM からの `migrate_out` が `__info__(:md5)` の `badarg`
+  で必ず落ちていた（v0.2.2 で直した。atomvm_phototaxis の実機確認で
+  見つかった）。AtomVM の `generic_unix` 版で送受信を通すテストは、まだ無い。
 
 ## 既知の制限
 
