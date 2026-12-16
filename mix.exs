@@ -8,7 +8,10 @@ defmodule MigSVtree.MixProject do
       elixir: "~> 1.20",
       start_permanent: Mix.env() == :prod,
       elixirc_paths: elixirc_paths(Mix.env()),
-      deps: deps()
+      deps: deps(),
+      description: "Migrate a running Supervisor tree, with its code, between BEAMs over Zenoh",
+      package: package(),
+      docs: docs()
     ]
   end
 
@@ -26,12 +29,27 @@ defmodule MigSVtree.MixProject do
   # Run "mix help deps" to learn about dependencies.
   defp deps do
     [
-      {:bns, github: "biyooon-ex/bns"},
+      {:bns, "~> 0.2.2"},
       # The application chooses one, as with bns: Zenohex on the BEAM (Mac,
       # Linux, Nerves), ZenohexPico on AtomVM.
       {:zenohex, "~> 0.10", optional: true},
       # Same version as bns and the AtomVM firmware.
-      {:zenohex_pico, "== 0.1.0-alpha.5", optional: true}
+      {:zenohex_pico, "== 0.1.0-alpha.5", optional: true},
+      {:ex_doc, "~> 0.40", only: :dev, runtime: false}
+    ]
+  end
+
+  defp package do
+    [
+      licenses: ["Apache-2.0"],
+      links: %{"GitHub" => "https://github.com/biyooon-ex/migsvtree"}
+    ]
+  end
+
+  defp docs do
+    [
+      main: "readme",
+      extras: ["README.md"]
     ]
   end
 end

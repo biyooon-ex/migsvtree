@@ -338,7 +338,7 @@ subscriber を先に declare してから get し、重複は `handoff_id` で�
 
 ## bns を前提にした見直し（2026-12-10）
 
-buid / blid は別ライブラリ **bns**（BEAM Name System、`~/git/bns`、GitHub
+buid / blid は別ライブラリ **bns**（Biyooon Name System、`~/git/bns`、GitHub
 `biyooon-ex/bns`）として実装され、ESP32（CoreS3）・Nerves（BBG）・Mac で
 動作が確認された。使い方は bns の `README.md`、設計の経緯は
 `docs/design_notes.md`（決定事項 1〜29）にある。migsvtree は bns を依存として
