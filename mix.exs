@@ -4,7 +4,7 @@ defmodule MigSVtree.MixProject do
   def project do
     [
       app: :migsvtree,
-      version: "0.2.3",
+      version: "0.3.0",
       elixir: "~> 1.20",
       start_permanent: Mix.env() == :prod,
       elixirc_paths: elixirc_paths(Mix.env()),
@@ -49,7 +49,7 @@ defmodule MigSVtree.MixProject do
   defp docs do
     [
       main: "readme",
-      extras: ["README.md", "README-jp.md"]
+      extras: ["README.md", "README-jp.md", "CHANGELOG.md"]
     ]
   end
 end

@@ -4,7 +4,7 @@ defmodule MigSVtree.Handoff do
   BEAMs over Zenoh.
 
   The application opens the Zenoh session and starts bns; `Handoff` only uses
-  them (design decisions 1 and 3). Put the three under one `one_for_all`
+  them. Put the three under one `one_for_all`
   supervisor, the process that holds the session first, so that when the
   session goes bad they all start again on a new one:
 
@@ -25,12 +25,12 @@ defmodule MigSVtree.Handoff do
   - `:session` (required) — the Zenoh session, or `{M, F, A}` that returns it.
   - `:name` — the registered name (default `MigSVtree.Handoff`). Pass the same
     atom as `:handoff` / `server` to the other functions. Several can run in
-    one BEAM, each with its own bns (decision 17).
+    one BEAM, each with its own bns.
   - `:bns` — the `:name` of the bns server that knows this BEAM's buid
     (default `Bns`).
   - `:zenoh` — `Zenohex` or `ZenohexPico` (default `Bns.Zenoh.default_impl/0`).
   - `:poll_interval_ms` (1000) and `:poll_get_timeout_ms` (500) — used only on
-    ZenohexPico, which polls with get (decisions 4 and 15). They can also be
+    ZenohexPico, which polls with get. They can also be
     set with `config :migsvtree, poll_interval_ms: ...`. Change the interval
     while running with `set_poll_interval/2`.
 
@@ -38,19 +38,19 @@ defmodule MigSVtree.Handoff do
 
   All keys start with `prefix/0`, `migsvtree/v<version>`, where the version is
   the range `~>` treats as compatible: major.minor while the major version is
-  0, else the major version (decisions 14 and 18). zenohd needs a storage on
+  0, else the major version. zenohd needs a storage on
   `migsvtree/**`.
 
   - `<prefix>/state/<name>` — the last state of a worker (last write wins).
   - `<prefix>/handoff/<destination buid>/<key>` — a tree sent to one BEAM.
-    The receiver overwrites it with a consumed marker (decision 19).
+    The receiver overwrites it with a consumed marker.
 
   ## Size
 
   A BEAM sends modules with debug information and other optional chunks
   removed (`:beam_lib.strip/1`). ZenohexPico cannot receive a value larger
   than about 3,900 bytes, so a bundle larger than that is sent with a warning;
-  an ESP32 receiver will not see it (decision 23).
+  an ESP32 receiver will not see it.
   """
 
   use GenServer
@@ -73,7 +73,7 @@ defmodule MigSVtree.Handoff do
   # Room for the watch's first get and the put before the ack wait starts.
   @call_margin_ms 5_000
   # ZenohexPico (zenoh-pico's Z_FRAG_MAX_SIZE = 4096) cannot receive a value
-  # much larger than this; the get returns nothing (decision 23).
+  # much larger than this; the get returns nothing.
   @pico_value_limit 3_900
 
   @type server :: atom()
@@ -91,7 +91,7 @@ defmodule MigSVtree.Handoff do
           term: term()
         }
 
-  @doc "The key prefix, such as `\"migsvtree/v0.2\"`."
+  @doc "The key prefix, such as `\"migsvtree/v0.3\"`."
   @spec prefix() :: binary()
   def prefix, do: @prefix
 
@@ -144,7 +144,7 @@ defmodule MigSVtree.Handoff do
 
   A get that fails is retried a few times. If it still fails, for example
   because the session is closed, `default_state` is returned and a warning is
-  logged (decision 20).
+  logged.
   """
   @spec get_state(atom(), term(), server()) :: term()
   def get_state(name, default_state, server \\ __MODULE__),
@@ -154,7 +154,7 @@ defmodule MigSVtree.Handoff do
 
   @doc """
   Sends `modules` (their object code) and `term` to the BEAM `to_buid` under
-  `key`, and waits until the receiver has taken it (decision 8).
+  `key`, and waits until the receiver has taken it.
 
   The receiver writes a consumed marker before it loads anything; this
   function returns `:ok` when it sees that marker. Without it within
@@ -431,7 +431,7 @@ defmodule MigSVtree.Handoff do
   end
 
   # Writes the consumed marker, then hands the bundle to the caller, who loads
-  # the modules and starts the tree after that (decision 8).
+  # the modules and starts the tree after that.
   defp consume(state, key_expr, bundle, from) do
     marker = :erlang.term_to_binary(%{consumed: bundle.handoff_id, by: state.buid})
 
@@ -638,7 +638,7 @@ defmodule MigSVtree.Handoff do
     end
   end
 
-  # AtomVM has no :beam_lib; its modules are already small (decision 23).
+  # AtomVM has no :beam_lib; its modules are already small.
   #
   # :beam_lib.strip/1 gzips its result. The BEAM's :code.load_binary/3 takes
   # that, but AtomVM's does not check for the "FOR1" header and fails with

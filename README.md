@@ -27,7 +27,7 @@ Each worker's state is carried over through a Zenoh Storage.
 
 - **A zenohd running somewhere.** migsvtree does not ship a zenohd
   configuration. The zenohd needs:
-  - A Storage that covers migsvtree's keys, `migsvtree/v0.2/**`
+  - A Storage that covers migsvtree's keys, `migsvtree/v0.3/**`
     (`MigSVtree.Handoff.prefix/0`). The prefix changes with the version, so
     `migsvtree/**` is a good choice.
   - What bns needs: a Storage for `bns/**` and a readable adminspace. See the
@@ -373,6 +373,21 @@ only overwrites; it never deletes). Call
 `MigSVtree.SupTree.start_link(topology)` on either BEAM, and each worker reads
 its state again in `init/1` and carries on. The logs of both BEAMs (lines that
 start with `migsvtree:`) show where it stopped.
+
+## Upgrading from 0.2
+
+The API is the same as 0.2.3, but the key prefix changed from
+`migsvtree/v0.2` to `migsvtree/v0.3` (it follows the version that `~>` treats
+as compatible). So:
+
+- BEAMs on 0.2 and 0.3 cannot talk to each other. Upgrade both sides.
+- State written by 0.2 is not read by 0.3, so workers start from their
+  defaults once.
+- A zenohd Storage on `migsvtree/**` covers both; one on `migsvtree/v0.2/**`
+  must be changed.
+- `DynSVhook` is now `MigSVtree.DynSVhook`. The example `DynSVtest` moved to
+  the tests.
+- Install from Hex: `{:migsvtree, "~> 0.3"}`. bns also comes from Hex.
 
 ## Upgrading from 0.1
 

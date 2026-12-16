@@ -26,7 +26,7 @@ Supervisor のツリーを、動いている BEAM から別の BEAM へ [Zenoh](
 
 - **zenohd がどこかで動いていること**。migsvtree は zenohd の
   設定ファイルを用意しない。zenohd に要るのは次のとおり。
-  - migsvtree のキー `migsvtree/v0.2/**`（`MigSVtree.Handoff.prefix/0`）を
+  - migsvtree のキー `migsvtree/v0.3/**`（`MigSVtree.Handoff.prefix/0`）を
     含む Storage。版が上がると接頭辞も変わるので、`migsvtree/**` にしておくと
     よい。
   - bns の要件（`bns/**` の Storage と、読み取りのできる adminspace）。
@@ -358,6 +358,20 @@ MigSVtree.SupTree.start_link(topology, reset: reset)
 するだけで消さない）。どちらかの BEAM で `MigSVtree.SupTree.start_link(topology)`
 を呼べば、各ワーカーが `init/1` で状態を読み直して続きから動く。どこで
 止まったかは、両方の BEAM のログ（`migsvtree:` で始まる）で追える。
+
+## 0.2 からの移行
+
+API は 0.2.3 と同じだが、キーの接頭辞が `migsvtree/v0.2` から
+`migsvtree/v0.3` に変わった（`~>` が互換とみなす範囲の版に従う）。そのため:
+
+- 0.2 と 0.3 の BEAM どうしは話せない。両方を上げる。
+- 0.2 で書いた状態は 0.3 からは読めないので、ワーカーは一度だけ既定値から
+  始まる。
+- zenohd の Storage が `migsvtree/**` なら両方を含む。`migsvtree/v0.2/**`
+  にしていたら変える。
+- `DynSVhook` は `MigSVtree.DynSVhook` になった。例の `DynSVtest` は
+  テストに移った。
+- Hex から入れる（`{:migsvtree, "~> 0.3"}`）。bns も Hex から入る。
 
 ## 0.1 からの移行
 

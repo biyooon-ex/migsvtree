@@ -1,7 +1,7 @@
 defmodule MigSVtree.Log do
   @moduledoc false
-  # Logs through Erlang's `:logger`, which both the BEAM and AtomVM have
-  # (design decision 11). Elixir's `Logger` is not available on AtomVM.
+  # Logs through Erlang's `:logger`, which both the BEAM and AtomVM have.
+  # Elixir's `Logger` is not available on AtomVM.
   #
   # On the BEAM, `:logger` feeds Elixir's Logger and its backends (RingLogger on
   # Nerves). On AtomVM, estdlib's `logger` drops messages unless
