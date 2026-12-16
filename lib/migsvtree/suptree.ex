@@ -115,7 +115,7 @@ defmodule MigSVtree.SupTree do
 
   @doc """
   `opts` の `:to` から宛先の buid を決める。送る前(ツリーを止める前)に
-  呼ばれ、宛先が今生きていることも bns で確かめる(決定 9、10)。
+  呼ばれ、宛先が今生きていることも bns で確かめる。
 
   - `to:` が UUID の形(`Bns.uuid?/1`) — buid とみなし、その BEAM が blid を
     名乗って生きていれば `{:ok, buid}`。
@@ -230,7 +230,7 @@ defmodule MigSVtree.SupTree do
   受け取り側が起動するようにするため。
 
   確認が取れなかった場合(`{:error, :ack_timeout}` など)、ツリーはこの BEAM
-  では止まったまま。どうするかはアプリが決める(決定 8)。
+  では止まったまま。どうするかはアプリが決める。
 
   `sv_name` はsupervisorの子孫プロセス自身から呼ぶとデッドロックする
   (supervisorが自分の子の終了を待つ一方、子は自分の呼び出しの返事を待つため)。
@@ -326,7 +326,7 @@ defmodule MigSVtree.SupTree do
   `$initial_call`の比較対象モジュールを差し替えられる(省略時は
   `MigSVtree.SupTree.Dynamic`)。`MigSVtree.SupTree`を経由しない独自の
   DynamicSupervisorベースのモジュールを判定対象にしたい場合は、そのモジュール名を
-  ここに渡す(`DynSVhook`/`DynSVtest`参照)。
+  ここに渡す(`MigSVtree.DynSVhook` と、テストの `MigSVtree.Test.DynSVtest` 参照)。
 
   典型的な使い方:
 

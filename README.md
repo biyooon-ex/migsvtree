@@ -1,37 +1,37 @@
 # MigSVtree
 
-Supervisor のツリーを、動いている BEAM から別の BEAM へ [Zenoh](https://zenoh.io/)
-経由で引き継ぐためのライブラリ。ツリーの形（topology）とワーカーのモジュール
-（コンパイル済みの object code）を宛先の BEAM に送り、各ワーカーの状態は Zenoh
-の Storage を通して引き継ぐ。
+[日本語](README-jp.md)
 
-- BEAM（Mac、Linux、Nerves）では [Zenohex](https://github.com/biyooon-ex/zenohex)、
-  AtomVM（ESP32）では ZenohexPico を使う。
-- 宛先は [bns](https://github.com/biyooon-ex/bns) の名前（blid）か ID（buid）で
-  指定する。
+A library that moves a running Supervisor tree from one BEAM to another over
+[Zenoh](https://zenoh.io/). It sends the shape of the tree (the topology) and
+the workers' modules (their compiled object code) to the destination BEAM.
+Each worker's state is carried over through a Zenoh Storage.
 
-設計の経緯と決定は [docs/zenohex_pico_handoff.md](docs/zenohex_pico_handoff.md)
-にある（以下の「決定 N」はそこでの番号）。
+- On the BEAM (Mac, Linux, Nerves) it uses
+  [Zenohex](https://github.com/biyooon-ex/zenohex). On AtomVM (ESP32) it uses
+  ZenohexPico.
+- You name the destination by its [bns](https://github.com/biyooon-ex/bns)
+  name (blid) or ID (buid).
 
-## 構成
+## Modules
 
-| モジュール | 役割 |
+| Module | Role |
 | --- | --- |
-| `MigSVtree.SupTree` | `{:supervisor, name, children}` / `{:dynsupervisor, name, children}` / `{:worker, child_spec}` というタプルの木から Supervisor のツリーを組み立てる。`migrate_out/4` / `resume/3` でツリーを丸ごと別の BEAM に引き継ぐ。 |
-| `MigSVtree.Handoff` | Zenoh の上で、ワーカーの状態（`put_state` / `get_state`）と、宛先の BEAM に送る「ハンドオフ」（topology とモジュール。`send_bundle` / `await_bundle`）を扱う GenServer。 |
-| `MigSVtree.Migratable` | `use MigSVtree.Migratable, name: name` で、GenServer の `init/1` が状態を読み、`terminate/2` が状態を書くようにするマクロ。 |
-| `MigSVtree.SmallSV` / `MigSVtree.SmallDSV` | `Supervisor` / `DynamicSupervisor` の薄いラッパー。 |
-| `DynSVhook` | 自前の DynamicSupervisor を `SupTree.derive_topology/2` に認識させるマクロ（`DynSVtest` に例）。 |
+| `MigSVtree.SupTree` | Builds a Supervisor tree from a tree of tuples: `{:supervisor, name, children}`, `{:dynsupervisor, name, children}` and `{:worker, child_spec}`. `migrate_out/4` and `resume/3` move the whole tree to another BEAM. |
+| `MigSVtree.Handoff` | A GenServer on top of Zenoh. It handles the workers' state (`put_state` / `get_state`) and the "handoff" sent to the destination BEAM (the topology and the modules; `send_bundle` / `await_bundle`). |
+| `MigSVtree.Migratable` | `use MigSVtree.Migratable, name: name` makes a GenServer read its state in `init/1` and write it in `terminate/2`. |
+| `MigSVtree.SmallSV` / `MigSVtree.SmallDSV` | Thin wrappers around `Supervisor` / `DynamicSupervisor`. |
+| `MigSVtree.DynSVhook` | A macro that lets `SupTree.derive_topology/2` recognize your own DynamicSupervisor (see `MigSVtree.Test.DynSVtest` in the tests for an example). |
 
-## 必要なもの
+## Requirements
 
-- **zenohd がどこかで動いていること**（決定 12）。migsvtree は zenohd の
-  設定ファイルを用意しない。zenohd に要るのは次のとおり。
-  - migsvtree のキー `migsvtree/v0.2/**`（`MigSVtree.Handoff.prefix/0`）を
-    含む Storage。版が上がると接頭辞も変わるので、`migsvtree/**` にしておくと
-    よい。
-  - bns の要件（`bns/**` の Storage と、読み取りのできる adminspace）。
-    詳しくは bns の README。
+- **A zenohd running somewhere.** migsvtree does not ship a zenohd
+  configuration. The zenohd needs:
+  - A Storage that covers migsvtree's keys, `migsvtree/v0.2/**`
+    (`MigSVtree.Handoff.prefix/0`). The prefix changes with the version, so
+    `migsvtree/**` is a good choice.
+  - What bns needs: a Storage for `bns/**` and a readable adminspace. See the
+    bns README for details.
 
   ```json5
   {
@@ -49,41 +49,41 @@ Supervisor のツリーを、動いている BEAM から別の BEAM へ [Zenoh](
   }
   ```
 
-- Elixir 1.20 / OTP 29（開発に使った版）。
-- Zenohex（`~> 0.10`）か ZenohexPico（`== 0.1.0-alpha.5`）のどちらか。
-  migsvtree ではどちらも optional なので、アプリが使う方を deps に足す。
+- Elixir 1.20 / OTP 29 (the versions used in development).
+- Either Zenohex (`~> 0.10`) or ZenohexPico (`== 0.1.0-alpha.5`). Both are
+  optional in migsvtree, so add the one your application uses to your deps.
 
-## インストール
+## Installation
 
 ```elixir
 def deps do
   [
-    {:migsvtree, github: "biyooon-ex/migsvtree"},
-    # BEAM（Mac、Linux、Nerves）では
+    {:migsvtree, "~> 0.3"},
+    # On the BEAM (Mac, Linux, Nerves)
     {:zenohex, "~> 0.10"}
-    # AtomVM（ESP32）では
+    # On AtomVM (ESP32)
     # {:zenohex_pico, "== 0.1.0-alpha.5"}
   ]
 end
 ```
 
-開発用のマシンで ZenohexPico をコンパイルするときは
-`ZENOHEX_PICO_AUTO_GIT_CLONE=1` を付ける（付けないと zenoh-pico を取ってくるか
-聞かれて止まる）。
+When you compile ZenohexPico on a development machine, set
+`ZENOHEX_PICO_AUTO_GIT_CLONE=1`. Without it, the build stops to ask whether to
+fetch zenoh-pico.
 
-## 起動のしかた
+## Starting it
 
-migsvtree は Zenoh のセッションを開かない（決定 1、3）。アプリがセッションを
-開き、bns と `MigSVtree.Handoff` にそれを渡す。セッションを持つプロセスを先頭に
-した `one_for_all` の Supervisor の下に置くと、セッションが壊れたときに全部が
-新しいセッションで起動し直す。
+migsvtree does not open a Zenoh session. Your application opens the session
+and passes it to bns and to `MigSVtree.Handoff`. Put them under a
+`one_for_all` Supervisor with the process that holds the session first. Then,
+if the session breaks, everything restarts with a new session.
 
 ```elixir
 children = [
   MyApp.ZenohSession,
   {Bns,
    session: {MyApp.ZenohSession, :session, []},
-   # ZenohexPico（ESP32）では zid も渡す（bns の README）
+   # With ZenohexPico (ESP32), also pass the zid (see the bns README)
    # zid: {MyApp.ZenohSession, :zid, []},
    blid: "bbg"},
   {MigSVtree.Handoff, session: {MyApp.ZenohSession, :session, []}},
@@ -93,66 +93,68 @@ children = [
 Supervisor.start_link(children, strategy: :one_for_all)
 ```
 
-`MyApp.ZenohSession` はセッションを開いて持っておくだけのプロセス（例えば
-`Agent`）。セッションの開き方は bns の README にある。
+`MyApp.ZenohSession` is a process that only opens the session and holds it
+(an `Agent`, for example). The bns README shows how to open the session.
 
-- bns と `MigSVtree.Handoff` は `init` で `{M, F, A}` を呼んでセッションを
-  取りに来る。`MyApp.ZenohSession` は、セッションが開けてから `init` を返す
-  （ESP32 なら Wi-Fi がつながるまで待つ）か、開けなければ落ちるようにする。
-- `MigSVtree.Handoff` は `init` で bns から自分の buid を受け取るので、bns の
-  後に置く。bns が居なければ `{:bns, Bns, reason}` で起動に失敗する。
-- AtomVM では Mix の application は起動されないが、migsvtree の application は
-  何も起動しないので、上の子を自分で起動すればよい。
+- bns and `MigSVtree.Handoff` call the `{M, F, A}` in their `init` to get the
+  session. `MyApp.ZenohSession` should return from `init` only after the
+  session is open (on ESP32, wait for Wi-Fi), or crash if it cannot open it.
+- `MigSVtree.Handoff` gets its own buid from bns in `init`, so put it after
+  bns. If bns is not running, it fails to start with `{:bns, Bns, reason}`.
+- AtomVM does not start Mix applications. migsvtree's application starts
+  nothing, so start the children above yourself.
 
-`MigSVtree.Handoff` のオプションは次のとおり。
+Options of `MigSVtree.Handoff`:
 
-| オプション | 既定 | 意味 |
+| Option | Default | Meaning |
 | --- | --- | --- |
-| `:session` | （必須） | Zenoh のセッション、またはそれを返す `{M, F, A}` |
-| `:name` | `MigSVtree.Handoff` | 登録名。ほかの関数の `server` / `:handoff` に同じ名前を渡す |
-| `:bns` | `Bns` | この BEAM の buid を知っている bns の登録名 |
-| `:zenoh` | `Bns.Zenoh.default_impl/0` | `Zenohex` か `ZenohexPico` |
-| `:poll_interval_ms` | 1000 | ZenohexPico でのポーリングの間隔（決定 15） |
-| `:poll_get_timeout_ms` | 500 | ZenohexPico でのポーリングの get のタイムアウト |
+| `:session` | (required) | The Zenoh session, or an `{M, F, A}` that returns it |
+| `:name` | `MigSVtree.Handoff` | Registered name. Pass the same name as `server` / `:handoff` to the other functions |
+| `:bns` | `Bns` | Registered name of the bns that knows this BEAM's buid |
+| `:zenoh` | `Bns.Zenoh.default_impl/0` | `Zenohex` or `ZenohexPico` |
+| `:poll_interval_ms` | 1000 | Polling interval with ZenohexPico |
+| `:poll_get_timeout_ms` | 500 | Timeout of the polling get with ZenohexPico |
 
-`:poll_interval_ms` と `:poll_get_timeout_ms` は `config :migsvtree, ...` でも
-指定でき、動いている間は `MigSVtree.Handoff.set_poll_interval/2` で変えられる。
-AtomVM では `config` が読めるかを確かめていないので、オプションで渡す。
+You can also set `:poll_interval_ms` and `:poll_get_timeout_ms` with
+`config :migsvtree, ...`, and change the interval while running with
+`MigSVtree.Handoff.set_poll_interval/2`. It is not confirmed that AtomVM can
+read `config`, so pass them as options there.
 
-## ツリーを別の BEAM に引き継ぐ
+## Moving a tree to another BEAM
 
-### ワーカーの書き方
+### Writing workers
 
-各ワーカーは `use MigSVtree.Migratable` を足すだけで、状態を引き継げるように
-なる。
+Add `use MigSVtree.Migratable` to a worker, and its state is carried over.
 
 ```elixir
 defmodule MyWorker do
   use MigSVtree.Migratable, name: :my_worker
 
   def start_link(default \\ 0), do: GenServer.start_link(__MODULE__, default, name: :my_worker)
-  # あとは handle_call などをふつうに書く
+  # Write handle_call and the rest as usual
 end
 ```
 
-- `name` は状態のキー（`MigSVtree.Handoff.put_state/3` の名前）。省くと
-  モジュール名。
-- `use` は `use GenServer` をしたうえで、次の `init/1` と `terminate/2` を
-  足す。どちらも定義し直せる。
-  - `init/1`: `Process.flag(:trap_exit, true)` をして、引数を既定値に
-    `MigSVtree.Migratable.restore_state(name, default)` で状態を読む。
-  - `terminate/2`: `MigSVtree.Migratable.persist_state(name, state)` で状態を
-    書く。
-- `restore_state/2` と `persist_state/2` は、`MigSVtree.Handoff` が動いて
-  いないとき（zenohd に届かないコールドブートや、セッションの部分木の
-  再起動中）も落ちない。`restore_state` は既定値を返し、`persist_state` は
-  何もせずに `{:error, :not_running}` を返す。どちらも warning を 1 行出す。
-  そのあいだに起動したワーカーは、Storage の状態ではなく既定値から始まる
-  （状態が巻き戻る）。巻き戻るより落ちるほうがよいワーカーは、`init/1` で
-  `MigSVtree.Handoff.get_state/3` を直接呼ぶ（こちらは `:noproc` で落ちる）。
+- `name` is the key of the state (the name for
+  `MigSVtree.Handoff.put_state/3`). It defaults to the module name.
+- The `use` does `use GenServer` and adds the `init/1` and `terminate/2` below.
+  You can override both.
+  - `init/1`: calls `Process.flag(:trap_exit, true)`, then reads the state with
+    `MigSVtree.Migratable.restore_state(name, default)`, using the argument as
+    the default.
+  - `terminate/2`: writes the state with
+    `MigSVtree.Migratable.persist_state(name, state)`.
+- `restore_state/2` and `persist_state/2` do not crash when
+  `MigSVtree.Handoff` is not running (a cold boot that cannot reach zenohd, or
+  while the session's subtree restarts). `restore_state` returns the default,
+  and `persist_state` does nothing and returns `{:error, :not_running}`. Both
+  log one warning. A worker started in that window starts from its default,
+  not from the state in the Storage (its state goes back). If a worker should
+  crash rather than go back, call `MigSVtree.Handoff.get_state/3` directly in
+  `init/1` (it exits with `:noproc`).
 
-**ESP32 に送るワーカーは、`use` を使わずに書く**と小さくなる（`use GenServer`
-が足す既定の関数だけで、1 モジュールあたり約 400 バイト）。
+**Workers sent to an ESP32 are smaller without `use`** (the default functions
+that `use GenServer` adds alone are about 400 bytes per module).
 
 ```elixir
 defmodule MyWorker do
@@ -162,8 +164,8 @@ defmodule MyWorker do
 
   @impl true
   def init(default) do
-    # これが無いと、Supervisor が止めるときに terminate/2 が呼ばれず、
-    # 状態が書かれない。
+    # Without this, terminate/2 is not called when the Supervisor stops the
+    # worker, and the state is not written.
     Process.flag(:trap_exit, true)
     {:ok, MigSVtree.Migratable.restore_state(__MODULE__, default)}
   end
@@ -174,22 +176,24 @@ defmodule MyWorker do
   @impl true
   def handle_call(:get, _from, state), do: {:reply, state, state}
 
-  # AtomVM の gen_server は handle_info/2 があるか確かめずに呼ぶ。
-  # trap_exit しているので {:EXIT, ...} もここに来る。
+  # AtomVM's gen_server calls handle_info/2 without checking that it exists.
+  # The worker traps exits, so {:EXIT, ...} messages also come here.
   @impl true
   def handle_info(_msg, state), do: {:noreply, state}
 end
 ```
 
-- `@behaviour GenServer` だと `child_spec/1` が無いので、topology には子の
-  map を直接書く（`%{id: MyWorker, start: {MyWorker, :start_link, [0]}}`。
-  `restart` などは必要なら足す）。
-- 受ける呼び出しの種類に応じて `handle_call/3`、`handle_cast/2` も定義する
-  （定義していない呼び出しが来ると落ちる）。
+- With `@behaviour GenServer` there is no `child_spec/1`, so write the child's
+  map directly in the topology
+  (`%{id: MyWorker, start: {MyWorker, :start_link, [0]}}`; add `restart` and
+  so on if needed).
+- Define `handle_call/3` and `handle_cast/2` for the calls the worker takes
+  (a call with no matching clause crashes the worker).
 
-### 送る側と受け取る側
+### Sender and receiver
 
-送る側（ツリーの外のプロセスから呼ぶ。ツリーの中から呼ぶとデッドロックする）:
+The sender (call it from a process outside the tree; calling it from inside
+the tree deadlocks):
 
 ```elixir
 topology = {:supervisor, :afo, [{:worker, MyWorker.child_spec(0)}]}
@@ -198,201 +202,211 @@ topology = {:supervisor, :afo, [{:worker, MyWorker.child_spec(0)}]}
 :ok = MigSVtree.SupTree.migrate_out(:afo, :afo, topology, to: "cores3")
 ```
 
-受け取る側:
+The receiver:
 
 ```elixir
 {:ok, pid} = MigSVtree.SupTree.resume(:afo, :infinity)
 ```
 
-- `migrate_out/4` は、宛先を決めて生きていることを bns で確かめ、
-  `Supervisor.stop/1` でツリーを止め（各ワーカーが `terminate/2` で状態を
-  書く）、topology とワーカーのモジュールを宛先に送り、受け取り側の確認を待つ。
-  宛先が決まらなければ、ツリーを止めずにエラーを返す。ツリーがこの BEAM で
-  動いていなければ、宛先を引く前に `{:error, :not_running}` を返す。
-- `resume/3` は、自分宛てのハンドオフが届くまで待ち、モジュールをロードして
-  ツリーを起動する。各ワーカーは `init/1` で状態を読む。ハンドオフが先に
-  届いていれば、すぐに受け取る。
-- ハンドオフは宛先の BEAM ごとのキーに送られ、受け取り側が「受け取った」印を
-  書いて送り手に知らせる（決定 8、19）。同じハンドオフを 2 回受け取ることは
-  無い。
+- `migrate_out/4` picks the destination and checks with bns that it is alive.
+  Then it stops the tree with `Supervisor.stop/1` (each worker writes its
+  state in `terminate/2`), sends the topology and the workers' modules to the
+  destination, and waits for the receiver to confirm. If no destination can be
+  picked, it returns an error without stopping the tree. If the tree is not
+  running on this BEAM, it returns `{:error, :not_running}` before looking up
+  the destination.
+- `resume/3` waits for a handoff addressed to this BEAM, loads the modules and
+  starts the tree. Each worker reads its state in `init/1`. If the handoff has
+  already arrived, it takes it at once.
+- A handoff is sent to a key for each destination BEAM. The receiver writes a
+  "received" mark, which tells the sender. The same handoff is never taken
+  twice.
 
-`to:` に書けるもの（決定 9、10）:
+What `to:` takes:
 
-| `to:` | 宛先 |
+| `to:` | Destination |
 | --- | --- |
-| blid（例 `"cores3"`） | その名前を名乗っている BEAM |
-| buid（UUID の形。大文字でもよい） | その buid の BEAM（blid を名乗っているものに限る） |
-| 省略 | 自分以外に名前を持つ BEAM がちょうど 1 つならそれ。0 個なら `{:error, :no_destination}`、2 個以上なら `{:error, {:ambiguous, blids}}` |
+| a blid (e.g. `"cores3"`) | The BEAM that has that name |
+| a buid (UUID form; upper case is fine) | The BEAM with that buid (only if it has a blid) |
+| omitted | If exactly one other BEAM has a name, that one. With none, `{:error, :no_destination}`; with two or more, `{:error, {:ambiguous, blids}}` |
 
-宛先が見つからなければ `{:error, {:no_such_destination, to}}`。bns で引くこと
-自体に失敗したとき（ルーターが答えない `{:error, :no_router}` など）は、bns の
-理由をそのまま返す。こちらは「宛先が無い」ではないので、少し待ってやり直してよい。
+If the destination is not found, it returns
+`{:error, {:no_such_destination, to}}`. If the bns lookup itself fails (for
+example `{:error, :no_router}` when the router does not answer), it returns
+the reason from bns as is. That does not mean "no destination", so you can
+wait a little and try again.
 
-`to:` を省けるのは、同じ zenohd に名前を持つ BEAM が 2 つだけのとき
-（自分と相手）に限る。3 つ目（例えば別の実験の CoreS3）がつながると
-`{:error, {:ambiguous, blids}}` になって送れない。同じコードで動く 2 台でも、
-ほかの BEAM が加わりうるなら、宛先をアプリが決めて `to:` に書く（例えば
-ビルド時の設定で、afo は `"bar"`、bar は `"afo"`）。
+You can omit `to:` only when exactly two BEAMs on the same zenohd have names
+(this one and the other). When a third one joins (say, a CoreS3 from another
+experiment), you get `{:error, {:ambiguous, blids}}` and nothing is sent. Even
+for two devices running the same code, if other BEAMs may join, have the
+application decide the destination and write it in `to:` (for example from a
+build-time setting: `"bar"` on afo, `"afo"` on bar).
 
-その他のオプション: `:ack_timeout`（受け取り側の確認を待つ時間。既定
-5000 ms。確認が取れなければ `{:error, :ack_timeout}`。送ったものは残るので、
-あとで受け取り側が受け取ればツリーはそちらで動く）、`:handoff`
-（`MigSVtree.Handoff` の登録名）。
+Other options: `:ack_timeout` (how long to wait for the receiver to confirm;
+5000 ms by default. Without a confirmation it returns `{:error, :ack_timeout}`.
+What was sent stays, so if the receiver takes it later, the tree runs there),
+and `:handoff` (the registered name of `MigSVtree.Handoff`).
 
-ツリーの停止と起動を自分で行いたいときは、`put_handoff/3`（送るだけ）と
-`await_handoff/3`（受け取ってモジュールをロードし、topology を返すだけ）を使う。
+To stop and start the tree yourself, use `put_handoff/3` (only sends) and
+`await_handoff/3` (only receives, loads the modules and returns the topology).
 
-### 注意
+### Caveats
 
-- **受け取る側のモジュールは、送る側のもので置き換わる**。`:worker` の
-  `start` に書かれたモジュールは、送る側の object code が送られ、受け取る側で
-  ロードされる（受け取る側に同じ名前のモジュールがあっても、上書きされる）。
-  そのため、送るモジュールは両方の BEAM で動くコードでなければならない。
-  ワーカーが呼ぶほかのモジュール（ドライバなど）は送られないので、受け取る側に
-  同じ名前・同じ API のものが要る。ワーカーの状態の形も両方でそろえる。
-- `resume/3`（または `start_link/1`）を使い捨てのプロセス（`Task.start/1`
-  など）から呼ぶと、ツリーのルートはそのプロセスにリンクされるので、
-  そのプロセスが終わるとツリーも止まる。`{:ok, pid} = SupTree.resume(...)` の
-  直後に `Process.unlink(pid)` すること。
-- `DynamicSupervisor` に動的に足した子は topology に含まれず、引き継がれない。
-  移った先でアプリがルートから展開し直す（決定 22）。
-- `Migratable` の `name` はコンパイル時に 1 つに決まるので、同じモジュールの
-  インスタンスを複数動かす用途には使えない。その場合は `name` を `start_link`
-  の引数で受け取り、`MigSVtree.Handoff.get_state/3` / `put_state/3` を直接
-  呼ぶ（`test/support/handoff_counter.ex` 参照）。
+- **The receiver's modules are replaced by the sender's.** For the modules in
+  a `:worker`'s `start`, the sender's object code is sent and loaded on the
+  receiver (it overwrites a module of the same name already there). So the
+  modules you send must run on both BEAMs. Other modules that a worker calls
+  (drivers and so on) are not sent, so the receiver needs ones with the same
+  names and APIs. The shape of the workers' state must also match on both.
+- If you call `resume/3` (or `start_link/1`) from a short-lived process
+  (`Task.start/1` and so on), the root of the tree is linked to that process,
+  and the tree stops when the process ends. Call `Process.unlink(pid)` right
+  after `{:ok, pid} = SupTree.resume(...)`.
+- Children added at run time to a `DynamicSupervisor` are not in the topology
+  and are not carried over. The application rebuilds them from the root on the
+  destination.
+- `Migratable`'s `name` is fixed at compile time, so it does not suit running
+  several instances of one module. In that case take the name as an argument
+  of `start_link` and call `MigSVtree.Handoff.get_state/3` / `put_state/3`
+  directly (see `test/support/handoff_counter.ex`).
 
-### 起動時に状態をリセットしたいとき
+### Resetting the state at start
 
-`MigSVtree.SupTree.start_link(topology, reset: %{name => initial_state})` は、
-各ワーカーの状態を初期値で書いてからツリーを起動する。
+`MigSVtree.SupTree.start_link(topology, reset: %{name => initial_state})`
+writes each worker's initial state before it starts the tree.
 
 ```elixir
 reset = if mode == :a, do: %{afo: {0}, bar: {0}}, else: %{}
 MigSVtree.SupTree.start_link(topology, reset: reset)
 ```
 
-### topology を実行中のツリーから組み立てる（BEAM のみ）
+### Building the topology from a running tree (BEAM only)
 
-`MigSVtree.SupTree.derive_topology/1` に、`start_link/1` で組み立てたツリーの
-ルート（pid か登録名）を渡すと、topology を組み立て直す。
-`:dynsupervisor` は子が空のものとして返る。自前の DynamicSupervisor を
-認識させるには、`use DynSVhook` したうえで第 2 引数にそのモジュールを渡す
-（`lib/migsvtree/dynsvtest.ex`）。AtomVM では使えない（次の節）。
+Pass `MigSVtree.SupTree.derive_topology/1` the root (a pid or a registered
+name) of a tree built with `start_link/1`, and it builds the topology again.
+A `:dynsupervisor` comes back with no children. To have your own
+DynamicSupervisor recognized, `use MigSVtree.DynSVhook` in it and pass that
+module as the second argument (see `test/support/dyn_sv_test.ex`). This does
+not work on AtomVM (next section).
 
-## ESP32（AtomVM）で使うとき
+## On ESP32 (AtomVM)
 
-- **受け取れる値は 1 つ約 3.9 KB まで**（決定 23）。zenoh-pico の既定の
-  `Z_FRAG_MAX_SIZE`（4096）のため、これより大きい値は ESP32 に届かない
-  （エラーにもならず、届かないだけ）。ハンドオフにはモジュールが入るので、
-  ESP32 が受け取れるのは小さな GenServer 1 つ程度のツリーまで。
-  - BEAM から送るモジュールは `:beam_lib.strip/1` でデバッグ情報などを除いて
-    から送る。例えば 9.4 KB のワーカーが 1.9 KB になる。
-  - ハンドオフが 3,900 バイトを超えると、送る側が警告のログを出す（送ることは
-    やめない。相手が BEAM なら受け取れるため）。
-  - 各ワーカーの状態は別のキーなので、それぞれ約 3.9 KB まで。
-  - 大きな値を分けて送る仕組み（決定 21）は、まだ入っていない。
-- **topology は引数で渡す**。AtomVM には `:supervisor.get_childspec/2` や、
-  ほかのプロセスの辞書を読む手段が無いので、`derive_topology/1` は使えない
-  （決定 22）。
-- **`:dynsupervisor` は使えない**。AtomVM には `DynamicSupervisor` が無い。
-- **BEAM から ESP32 へ送るモジュールは、AtomVM で動くコードにする**（前の
-  節の「受け取る側のモジュールは置き換わる」）。例えば Elixir の `Logger`
-  （`require Logger` して `Logger.info` などを呼ぶと `Logger.__should_log__/2`
-  などの呼び出しが入る）、`String`、`Regex` は AtomVM に無い。ログは
-  `:logger` を直接呼ぶ。AtomVM に有る関数の一覧は、exatomvm の deps の
-  `atomvm/priv/funcs.txt` にある。ただし一覧に有っても、引数によっては
-  AtomVM で落ちる関数がある（例えば `erlang:get_module_info/2` は
-  `:module`・`:attributes`・`:compile`・`:exports` 以外のキーで `badarg`。
-  `Module.__info__(:md5)` もこれで落ちる）。
-- OTP でコンパイルしたモジュールを AtomVM でロードするには、新しい AtomVM が
-  要る（2026 年 10 月ごろの互換性の修正以降。決定 13）。
-- AtomVM には `:code.purge/1` が無いので、モジュールのロードの前に purge
-  しない。
-- AtomVM の `:code.load_binary/3` は gzip で圧縮したモジュールを読めない
-  （BEAM は読める）。`:beam_lib.strip/1` の出力は gzip で圧縮されているので、
-  BEAM から送るときは解いてから送る（v0.2.3 から。v0.2.2 までは、BEAM から
-  ESP32 に送ったモジュールのロードで必ず落ちていた）。AtomVM には
-  `:zlib.gunzip/1` が無く、受け取る側では解けない。
-- ESP32 では自分宛てのハンドオフをポーリング（既定 1000 ms ごとの get）で
-  待つ。そのため、zenoh-pico に修正を当てた AtomVM のファームウェアが要る
-  （bns の README の「Notes for ESP32」）。
-- ログは Erlang の `:logger` に出す。AtomVM では、アプリが起動時に
-  `:logger_manager` を起動しないとログは捨てられる。既定のレベルは `notice`
-  なので、`info` を見るにはレベルを下げる。
-- 送るワーカーを小さくする方法は「ワーカーの書き方」。ほかに
-  `@compile :no_line_info`（行番号の情報を除く）、ワーカーの中の大きな処理を
-  送らないモジュール（受け取る側に元からあるもの）に移す、がある。
-  ハンドオフの大きさは、モジュール 1 つにつき約 230 バイト + strip 後の
-  object code（gzip で圧縮しない大きさ）、それに topology などで約 400 バイト。
-  圧縮しないので、BEAM から送るモジュールは v0.2.2 までの見積もりより
-  5 割ほど大きい。上限（約 3.9 KB）を超えるハンドオフは、分けて送る仕組み
-  （決定 21）ができるまで ESP32 では受け取れない。
-- **ESP32 では、Zenoh の get が AtomVM のスケジューラを塞ぐ**。zenohex_pico の
-  ESP32 版の get は同期の NIF で、答えが来るか期限が来るまで、呼んだ
-  スケジューラ（ESP32-S3 では 2 本）を 1 本ふさぐ。値が無いだけならすぐ
-  返るが、ネットワークやルーターに問題があると数秒待つことがあり、2 つの
-  プロセス（bns と `MigSVtree.Handoff` など）が同時に待つと AtomVM 全体が
-  止まる。対策は未定（[docs/zenohex_pico_handoff.md](docs/zenohex_pico_handoff.md)
-  の「ESP32 では get がスケジューラを塞ぐ」）。
-- AtomVM での動作は、ほとんど確かめていない。テストはすべて Mac の BEAM で
-  走り（ZenohexPico も Mac の Unix 版）、AtomVM 向けの確認は、呼ぶ関数が
-  `funcs.txt` に有るかを突き合わせただけである。そのため、関数は有るが
-  引数や状況によって AtomVM で振る舞いが違うものは見つけられない。実際、
-  v0.2.1 までは AtomVM からの `migrate_out` が `__info__(:md5)` の `badarg`
-  で必ず落ちていた（v0.2.2 で直した。atomvm_phototaxis の実機確認で
-  見つかった）。v0.2.2 までは、BEAM から送ったモジュールを ESP32 が
-  ロードするところでも必ず落ちていた（gzip。v0.2.3 で直した）。AtomVM の
-  `generic_unix` 版で送受信を通すテストは、まだ無い。
+- **A single value received can be at most about 3.9 KB.** Because of
+  zenoh-pico's default `Z_FRAG_MAX_SIZE` (4096), larger values do not reach the
+  ESP32 (with no error; they just do not arrive). A handoff contains modules,
+  so an ESP32 can take a tree of about one small GenServer.
+  - Modules sent from the BEAM go through `:beam_lib.strip/1` first, which
+    removes debug information and the like. For example, a 9.4 KB worker
+    becomes 1.9 KB.
+  - When a handoff is over 3,900 bytes, the sender logs a warning (it still
+    sends it, because a BEAM on the other side can take it).
+  - Each worker's state is a separate key, so each can be up to about 3.9 KB.
+  - Sending large values in pieces is not implemented yet.
+- **Pass the topology as an argument.** AtomVM has no
+  `:supervisor.get_childspec/2` and no way to read another process's
+  dictionary, so `derive_topology/1` does not work there.
+- **`:dynsupervisor` does not work.** AtomVM has no `DynamicSupervisor`.
+- **Modules sent from the BEAM to an ESP32 must be code that runs on AtomVM**
+  (see "The receiver's modules are replaced" above). For example, Elixir's
+  `Logger` (`require Logger` and `Logger.info` add calls such as
+  `Logger.__should_log__/2`), `String` and `Regex` do not exist on AtomVM. Call
+  `:logger` directly for logs. The list of functions AtomVM has is in
+  `atomvm/priv/funcs.txt` in exatomvm's deps. Note that some functions on the
+  list still crash on AtomVM for some arguments (for example
+  `erlang:get_module_info/2` raises `badarg` for keys other than `:module`,
+  `:attributes`, `:compile` and `:exports`, so `Module.__info__(:md5)` crashes).
+- Loading modules compiled by OTP on AtomVM needs a recent AtomVM (after the
+  compatibility fixes of around October 2026).
+- AtomVM has no `:code.purge/1`, so modules are not purged before loading.
+- AtomVM's `:code.load_binary/3` cannot read gzip-compressed modules (the BEAM
+  can). The output of `:beam_lib.strip/1` is gzip-compressed, so the sender
+  on the BEAM decompresses it before sending (since v0.2.3; up to v0.2.2,
+  loading a module sent from the BEAM to an ESP32 always crashed). AtomVM has
+  no `:zlib.gunzip/1`, so the receiver cannot decompress it.
+- On ESP32, the handoff for this BEAM is awaited by polling (a get every
+  1000 ms by default). This needs AtomVM firmware with a patch to zenoh-pico
+  (see "Notes for ESP32" in the bns README).
+- Logs go to Erlang's `:logger`. On AtomVM, logs are dropped unless the
+  application starts `:logger_manager` at boot. The default level is
+  `notice`, so lower it to see `info`.
+- See "Writing workers" for how to make the workers you send smaller. Other
+  ways are `@compile :no_line_info` (drops line number information) and moving
+  large parts of a worker into modules that are not sent (ones already on the
+  receiver). A handoff is about 230 bytes per module plus the stripped object
+  code (uncompressed), and about 400 bytes for the topology and the rest.
+  Because the code is not compressed, modules sent from the BEAM are about 50%
+  larger than estimated up to v0.2.2. A handoff over the limit (about 3.9 KB)
+  cannot be taken by an ESP32 until sending in pieces is implemented.
+- **On ESP32, a Zenoh get blocks an AtomVM scheduler.** zenohex_pico's get on
+  ESP32 is a synchronous NIF. Until a reply or the timeout comes, it blocks the
+  scheduler that called it (the ESP32-S3 has two). When there is simply no
+  value it returns at once, but with network or router trouble it can wait
+  several seconds, and if two processes (bns and `MigSVtree.Handoff`, say) wait
+  at the same time, all of AtomVM stops. There is no fix yet.
+- Very little has been checked on AtomVM. All tests run on the BEAM on a Mac
+  (ZenohexPico too, as its Unix build). The only check for AtomVM was that the
+  functions called are in `funcs.txt`. So functions that exist but behave
+  differently on AtomVM for some arguments or situations are not found. In
+  fact, up to v0.2.1, `migrate_out` from AtomVM always crashed with `badarg`
+  from `__info__(:md5)` (fixed in v0.2.2; found on real hardware). Up to
+  v0.2.2, an ESP32 also always crashed loading modules sent from the BEAM
+  (gzip; fixed in v0.2.3). There is no test yet that sends and receives on
+  AtomVM's `generic_unix` build.
 
-## 既知の制限
+## Known limitations
 
-送る側か受け取る側が途中で落ちた場合のための特別な仕組みは無い（決定 11）。
-次の場合、ツリーはどこでも動いていない状態になる。
+There is no special handling for the sender or the receiver crashing in the
+middle. In the following cases the tree ends up running nowhere:
 
-1. 送る側がツリーを止めてからハンドオフを送るまでの間に落ちた。
-2. 送る側がハンドオフを送った直後に落ち、それがまだ送信キューにあった。
-3. 受け取る側が「受け取った」印を書いてからツリーを起動するまでの間に
-   落ちた（送る側は成功したと判断する）。
+1. The sender crashed after stopping the tree and before sending the handoff.
+2. The sender crashed right after sending the handoff, while it was still in
+   the send queue.
+3. The receiver crashed after writing the "received" mark and before starting
+   the tree (the sender considers it a success).
 
-受け取る側が居ない・受け取らない場合は、送る前の生存確認か
-`{:error, :ack_timeout}` でわかる。
+If the receiver is absent or does not take the handoff, you learn it from the
+liveness check before sending, or from `{:error, :ack_timeout}`.
 
-**復旧のしかた**: 各ワーカーの状態は Storage に残っている（`put_state` は上書き
-するだけで消さない）。どちらかの BEAM で `MigSVtree.SupTree.start_link(topology)`
-を呼べば、各ワーカーが `init/1` で状態を読み直して続きから動く。どこで
-止まったかは、両方の BEAM のログ（`migsvtree:` で始まる）で追える。
+**How to recover**: each worker's state stays in the Storage (`put_state`
+only overwrites; it never deletes). Call
+`MigSVtree.SupTree.start_link(topology)` on either BEAM, and each worker reads
+its state again in `init/1` and carries on. The logs of both BEAMs (lines that
+start with `migsvtree:`) show where it stopped.
 
-## 0.1 からの移行
+## Upgrading from 0.1
 
-0.2 で API と前提が変わった。0.1 を使っていたアプリ（例えば phototaxis）は
-次を直す。
+The API and the assumptions changed in 0.2. Applications that used 0.1 need
+these changes:
 
-- `MigSVtree.ZenohConfig` は無くなった。アプリが Zenoh のセッションを開き、
-  bns と `MigSVtree.Handoff` を自分の Supervisor の下に置く（「起動のしかた」）。
-  migsvtree の Application は `Handoff` を起動しない。子に `MigSVtree.Handoff`
-  とだけ書いていたところは、`{MigSVtree.Handoff, session: ...}` にする。
-- `config :migsvtree, router_endpoint: ...` は使われなくなった。ルーターの
-  場所は、アプリがセッションを開くときの設定に書く。
-- アプリの deps に bns と、Zenohex（`~> 0.10`）か ZenohexPico を足す
-  （migsvtree では optional になった）。
-- `migrate_out/3` は `migrate_out/4`（`opts` に `:to` など）、
-  `put_handoff/2` は `put_handoff/3`、`await_handoff/2` と `resume/2` は
-  `opts` を取る `/3` になった。`opts` を省けば、`to:` なし（自分以外に名前を
-  持つ BEAM がちょうど 1 つならそれ）で動く。
-- `migrate_out` は、宛先の BEAM が受け取ったことを確かめるまで待つ（既定
-  5 秒）。確かめられなければ `{:error, :ack_timeout}` を返す。
-- 宛先の BEAM は bns で名前（blid）を名乗っている必要がある。
-- ハンドオフは宛先の BEAM ごとのキーに送られ、受け取った印で 2 回目の
-  受け取りを防ぐ。0.1 で要った「受け取った直後に少し待ってから次の待ち受けを
-  始める」処理と、`allowed_origin: :remote` の前提は要らない。
-- 汎用の `put_term` / `get_term` / `await_term` は無くなった（決定 16）。
-- キーは `Elixir.MigSVtree.Handoff/...` から `migsvtree/v0.2/...` に変わった。
-  zenohd の Storage（`Elixir.MigSVtree.Handoff/**`）を `migsvtree/**` と
-  `bns/**` に変え、adminspace を読めるようにする（「必要なもの」）。0.1 で
-  書いた状態は 0.2 からは読めない。
-- 0.1 と 0.2 の BEAM どうしは話せない。引き継ぐ相手は両方とも 0.2 にする。
+- `MigSVtree.ZenohConfig` is gone. The application opens the Zenoh session and
+  puts bns and `MigSVtree.Handoff` under its own Supervisor (see "Starting
+  it"). migsvtree's Application does not start `Handoff`. Where a child was
+  written as just `MigSVtree.Handoff`, write `{MigSVtree.Handoff, session: ...}`.
+- `config :migsvtree, router_endpoint: ...` is no longer used. Put the router's
+  location in the configuration the application uses to open the session.
+- Add bns and either Zenohex (`~> 0.10`) or ZenohexPico to the application's
+  deps (they are optional in migsvtree now).
+- `migrate_out/3` became `migrate_out/4` (`:to` and others go in `opts`),
+  `put_handoff/2` became `put_handoff/3`, and `await_handoff/2` and `resume/2`
+  became `/3` with `opts`. Without `opts`, they work with no `to:` (if exactly
+  one other BEAM has a name, that one).
+- `migrate_out` waits until the destination BEAM confirms it received the
+  handoff (5 seconds by default). Without a confirmation it returns
+  `{:error, :ack_timeout}`.
+- The destination BEAM must have a name (blid) in bns.
+- A handoff is sent to a key for each destination BEAM, and the "received"
+  mark prevents a second take. The 0.1 workaround of waiting a little after
+  receiving before awaiting the next one, and the `allowed_origin: :remote`
+  assumption, are no longer needed.
+- The generic `put_term` / `get_term` / `await_term` are gone.
+- Keys changed from `Elixir.MigSVtree.Handoff/...` to `migsvtree/v0.2/...`.
+  Change the zenohd Storage (`Elixir.MigSVtree.Handoff/**`) to `migsvtree/**`
+  and `bns/**`, and make the adminspace readable (see "Requirements"). State
+  written by 0.1 cannot be read by 0.2.
+- BEAMs on 0.1 and 0.2 cannot talk to each other. Both sides must be on 0.2.
 
-## テスト
+## Tests
 
 ```sh
 export ZENOHEX_PICO_AUTO_GIT_CLONE=1
@@ -400,32 +414,34 @@ mix deps.get
 mix test
 ```
 
-`zenohd` が `PATH` にあれば、テストは自分で zenohd を起動する
-（`127.0.0.1:17461`、設定は `test/support/zenohd_test.json5`）。ふだん使う
-7447 番や bns のテスト（17460）とはぶつからない。zenohd が無いと、Zenoh を
-使うテスト（`:zenoh` タグ）は飛ばされる。
+If `zenohd` is on the `PATH`, the tests start their own zenohd
+(`127.0.0.1:17461`, configured by `test/support/zenohd_test.json5`). It does
+not clash with the usual port 7447 or with bns's tests (17460). Without
+zenohd, the tests that use Zenoh (tagged `:zenoh`) are skipped.
 
-テストは 1 つの BEAM の中にセッション・bns・`MigSVtree.Handoff` の組を複数
-立てて、BEAM どうしのやり取りを試す（`test/support/node.ex`）。ZenohexPico の
-セッションを使う組とのやり取りも含む。
+The tests run several sets of a session, bns and `MigSVtree.Handoff` inside one
+BEAM to exercise the exchange between BEAMs (`test/support/node.ex`). This
+includes exchanges with a set that uses a ZenohexPico session.
 
-## トラブルシューティング
+## Troubleshooting
 
-### put の直後の get が空になる
+### A get right after a put comes back empty
 
-put したキーをすぐ get すると、数 % の割合で空の答えになる。put はルーターを
-通ってストレージのプラグインに渡され、書き込みは非同期に行われるので、put が
-`:ok` を返しても、直後の get の時点ではまだストレージに無いことがある（数 ms で
-入る）。Zenohex の `Zenohex.Session.get/4` は、答えが 0 件のときに
-`"channel is empty and closed"` のエラーを返し、bns の `Bns.Zenoh.get/4` は
-これを `{:ok, []}` にする。`MigSVtree.Handoff.get_state/3` は空の答えでも
-5 ms おきに数回やり直す。それでも読めないときは既定値を返し、エラーのときは
-警告のログを出す（決定 20）。
+If you get a key right after putting it, the answer is empty a few percent of
+the time. A put goes through the router to the storage plugin, which writes it
+asynchronously. So even after the put returns `:ok`, the value may not be in
+the storage yet at the time of the next get (it lands within a few ms).
+Zenohex 0.10.2 and earlier return the error `"channel is empty and closed"`
+from `Zenohex.Session.get/4` when there are no replies, and bns's
+`Bns.Zenoh.get/4` turns it into `{:ok, []}`. `MigSVtree.Handoff.get_state/3`
+retries an empty answer a few times, 5 ms apart. If it still cannot read the
+value it returns the default, and on an error it logs a warning.
 
-ルーターへの get（`@/*/router`）は put の直後でも空にならない（1000 回で 0 回）
-ので、返事を受け取り損ねる競合ではない。
+A get to the router (`@/*/router`) right after a put is never empty (0 in
+1000), so this is not a race in which replies get lost.
 
-また、Zenoh の put は相手に届いたことを待たないので、ある BEAM が
-`put_state` した直後に別の BEAM が `get_state` すると、古い値が読めることが
-ある。ツリーの引き継ぎでは、送る側が状態を書いてからハンドオフを送るので
-起きにくいが、別のキーへの put どうしの順番は保証されていない。
+Also, a Zenoh put does not wait until it reaches the other side. If one BEAM
+calls `put_state` and another BEAM calls `get_state` right after, the old
+value may be read. When a tree moves, the sender writes the state before it
+sends the handoff, so this is unlikely, but the order of puts to different
+keys is not guaranteed.

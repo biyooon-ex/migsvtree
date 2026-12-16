@@ -1,14 +1,14 @@
-defmodule DynSVtest do
+defmodule MigSVtree.Test.DynSVtest do
   @moduledoc """
   `MigSVtree.SupTree.start_link/1` を経由せずに組み立てたSV treeでも、
-  `MigSVtree.SupTree.derive_topology/2` に `DynSVhook` 経由のモジュール名を
+  `MigSVtree.SupTree.derive_topology/2` に `MigSVtree.DynSVhook` 経由のモジュール名を
   第2引数として渡せば木構造を復元できることを示すサンプル。
 
-  `DynSVtest`自身が`use DynSVhook`したDynamicSupervisorコールバックモジュールを
+  このモジュール自身が`use MigSVtree.DynSVhook`したDynamicSupervisorコールバックモジュールを
   兼ねており、`sv1_1`/`sv2_1`のコールバックとして使われる。
   """
 
-  use DynSVhook
+  use MigSVtree.DynSVhook
 
   @impl true
   def init(_init_arg), do: DynamicSupervisor.init(strategy: :one_for_one)
@@ -68,7 +68,7 @@ defmodule DynSVtest do
     {:ok, _} =
       MigSVtree.SmallSV.start_child(
         sv0,
-        supervisor_child_spec(:sv1_1, {DynSVtest, :start_link, [:sv1_1]})
+        supervisor_child_spec(:sv1_1, {__MODULE__, :start_link, [:sv1_1]})
       )
 
     {:ok, _} = DynamicSupervisor.start_child(:sv1_1, tick_child_spec(:tick1_1_0))
@@ -76,7 +76,7 @@ defmodule DynSVtest do
     {:ok, _} =
       MigSVtree.SmallSV.start_child(
         sv0,
-        supervisor_child_spec(:sv2_1, {DynSVtest, :start_link, [:sv2_1]})
+        supervisor_child_spec(:sv2_1, {__MODULE__, :start_link, [:sv2_1]})
       )
 
     sv0
@@ -91,7 +91,7 @@ defmodule DynSVtest do
   """
   def run do
     sv0 = build_tree()
-    topology = MigSVtree.SupTree.derive_topology(sv0, DynSVtest)
+    topology = MigSVtree.SupTree.derive_topology(sv0, __MODULE__)
     IO.inspect(topology, label: "derived topology")
     topology
   end
