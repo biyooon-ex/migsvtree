@@ -1,6 +1,6 @@
 # MigSVtree
 
-[日本語](README-jp.md)
+[Japanese documents here / 日本語はこちら](README-jp.md)
 
 A library that moves a running Supervisor tree from one BEAM to another over
 [Zenoh](https://zenoh.io/). It sends the shape of the tree (the topology) and

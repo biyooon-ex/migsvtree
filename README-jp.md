@@ -1,6 +1,6 @@
 # MigSVtree
 
-[English](README.md)
+[English documents here / 英語はこちら](README.md)
 
 Supervisor のツリーを、動いている BEAM から別の BEAM へ [Zenoh](https://zenoh.io/)
 経由で引き継ぐためのライブラリ。ツリーの形（topology）とワーカーのモジュール
