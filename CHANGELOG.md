@@ -1,6 +1,6 @@
 # Changelog
 
-## v0.3.0 (unreleased)
+## v0.3.0 (2026-12-16)
 
 First release on Hex. The API is the same as v0.2.3.
 
