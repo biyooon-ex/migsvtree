@@ -1,5 +1,17 @@
 # Changelog
 
+## v0.3.1 (unreleased)
+
+### Added
+
+- `:telemetry` events from `MigSVtree.SupTree`, for watching trees move (for
+  example on a dashboard): `migrate_out/4`, `await_handoff/3` and
+  `start_link/1,2` are wrapped in `:telemetry.span/3` as
+  `[:migsvtree, :migrate_out | :await_handoff | :start_link, ...]`. See
+  "Telemetry" in the README. From PR #1 by NISHIUCHI Kazuma
+  (@nishiuchikazuma), brought up to date with 0.3.
+- `:telemetry` is an optional dependency: events are emitted only when the
+  application has it. Return values and behavior do not change.
 ## v0.3.0 (2026-12-16)
 
 First release on Hex. The API is the same as v0.2.3.

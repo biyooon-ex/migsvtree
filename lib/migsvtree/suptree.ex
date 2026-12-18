@@ -20,6 +20,27 @@ defmodule MigSVtree.SupTree do
   ルートも子と同じ形式のノードとして `start_link/1` に渡す。例えば
   `MigSVtree.SupTree.start_link({:supervisor, :afo, [{:supervisor, :bar, [...]}]})`
   のように、ネストした子と同じ書き方でルートを表せる。
+
+  ## Telemetry
+
+  アプリの deps に `:telemetry` があれば（migsvtree では optional）、次の関数は
+  `:telemetry.span/3` の形で `[:migsvtree, <name>, :start | :stop | :exception]`
+  を出す。`:stop` と `:exception` の measurements には `duration`（native time
+  unit）が入る。イベントを出しても、戻り値と動きは変わらない。
+
+  | 関数 | `<name>` | `:start` の metadata | `:stop` で足される metadata |
+  | --- | --- | --- | --- |
+  | `migrate_out/4` | `:migrate_out` | `sv_name`、`key` | `result`（`:ok` / `:error`） |
+  | `await_handoff/3` | `:await_handoff` | `key` | `result`、`modules_loaded`（ロードできたモジュールの数） |
+  | `start_link/1,2` | `:start_link` | `sv_name`、`reset`（`reset:` が空でない map か） | `result` |
+
+  `result: :error` のときは、`{:error, reason}` の `reason` が `reason` に入る。
+  `resume/3` では `:await_handoff` と `:start_link` が出る。`start_link/2` の
+  span は、`reset:` の書き込みとツリーの起動の両方を含む。
+
+  `:exception` の metadata には、`:telemetry.span/3` の決まりどおり `kind`、
+  `reason`、`stacktrace` が入る。handler は呼んだプロセスの中で同期的に
+  動くので、重い処理（I/O など）をしないこと。
   """
 
   @type node_spec ::
@@ -29,10 +50,17 @@ defmodule MigSVtree.SupTree do
 
   @spec start_link({:supervisor, atom(), [node_spec()]} | {:dynsupervisor, atom(), [node_spec()]}) ::
           Supervisor.on_start()
-  def start_link({:supervisor, name, children}) when is_list(children),
+  def start_link({_kind, name, children} = topology) when is_list(children) do
+    MigSVtree.Telemetry.span([:migsvtree, :start_link], %{sv_name: name, reset: false}, fn ->
+      result = do_start_link(topology)
+      {result, Map.merge(%{sv_name: name, reset: false}, result_meta(result))}
+    end)
+  end
+
+  defp do_start_link({:supervisor, name, children}),
     do: MigSVtree.SupTree.Static.start_link(name, children)
 
-  def start_link({:dynsupervisor, name, children}) when is_list(children),
+  defp do_start_link({:dynsupervisor, name, children}),
     do: MigSVtree.SupTree.Dynamic.start_link(name, children)
 
   @doc """
@@ -52,12 +80,17 @@ defmodule MigSVtree.SupTree do
   `MigSVtree.Handoff`)。
   """
   @spec start_link(node_spec(), keyword()) :: Supervisor.on_start()
-  def start_link(topology, opts) do
-    opts
-    |> Keyword.get(:reset, %{})
-    |> MigSVtree.Handoff.put_states(handoff(opts))
+  def start_link({_kind, name, _children} = topology, opts) do
+    reset = Keyword.get(opts, :reset, %{})
+    metadata = %{sv_name: name, reset: map_size(reset) > 0}
 
-    start_link(topology)
+    # One span for both the reset and the start, so that a failing reset is
+    # seen too (it exits if MigSVtree.Handoff is not running).
+    MigSVtree.Telemetry.span([:migsvtree, :start_link], metadata, fn ->
+      MigSVtree.Handoff.put_states(reset, handoff(opts))
+      result = do_start_link(topology)
+      {result, Map.merge(metadata, result_meta(result))}
+    end)
   end
 
   @doc false
@@ -205,19 +238,28 @@ defmodule MigSVtree.SupTree do
   @spec await_handoff(term(), timeout(), keyword()) ::
           {:ok, node_spec()} | {:error, :timeout | term()}
   def await_handoff(key, timeout \\ :infinity, opts \\ []) do
+    MigSVtree.Telemetry.span([:migsvtree, :await_handoff], %{key: key}, fn ->
+      {result, modules_loaded} = do_await_handoff(key, timeout, opts)
+      {result, Map.merge(%{key: key, modules_loaded: modules_loaded}, result_meta(result))}
+    end)
+  end
+
+  defp do_await_handoff(key, timeout, opts) do
     case MigSVtree.Handoff.await_bundle(key, timeout, handoff(opts)) do
       {:ok, %{modules: modules, term: topology}} ->
-        Enum.each(modules, fn %{module: module, filename: filename, binary: binary} ->
-          # AtomVM has no :code.purge/1.
-          if not atomvm?(), do: :code.purge(module)
-          :code.load_binary(module, filename, binary)
-        end)
-
-        {:ok, topology}
+        loaded = Enum.count(modules, &load_module/1)
+        {{:ok, topology}, loaded}
 
       {:error, reason} ->
-        {:error, reason}
+        {{:error, reason}, 0}
     end
+  end
+
+  # Loads one module of a handoff; true if it was loaded.
+  defp load_module(%{module: module, filename: filename, binary: binary}) do
+    # AtomVM has no :code.purge/1.
+    if not atomvm?(), do: :code.purge(module)
+    match?({:module, _}, :code.load_binary(module, filename, binary))
   end
 
   @doc """
@@ -249,10 +291,22 @@ defmodule MigSVtree.SupTree do
   @spec migrate_out(sv_name :: atom(), key :: term(), topology :: node_spec(), keyword()) ::
           :ok | {:error, term()}
   def migrate_out(sv_name, key, topology, opts \\ []) do
-    if running?(sv_name),
-      do: do_migrate_out(sv_name, key, topology, opts),
-      else: {:error, :not_running}
+    metadata = %{sv_name: sv_name, key: key}
+
+    MigSVtree.Telemetry.span([:migsvtree, :migrate_out], metadata, fn ->
+      result =
+        if running?(sv_name),
+          do: do_migrate_out(sv_name, key, topology, opts),
+          else: {:error, :not_running}
+
+      {result, Map.merge(metadata, result_meta(result))}
+    end)
   end
+
+  defp result_meta(:ok), do: %{result: :ok}
+  defp result_meta({:ok, _}), do: %{result: :ok}
+  defp result_meta({:error, reason}), do: %{result: :error, reason: reason}
+  defp result_meta(other), do: %{result: :error, reason: other}
 
   defp do_migrate_out(sv_name, key, topology, opts) do
     case resolve_destination(opts) do

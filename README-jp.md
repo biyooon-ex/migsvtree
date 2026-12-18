@@ -278,6 +278,31 @@ MigSVtree.SupTree.start_link(topology, reset: reset)
 認識させるには、`use MigSVtree.DynSVhook` したうえで第 2 引数にそのモジュールを渡す
 （例はテストの `test/support/dyn_sv_test.ex`）。AtomVM では使えない（次の節）。
 
+## Telemetry
+
+アプリの deps に `:telemetry` があれば、migsvtree は `:telemetry.span/3` の
+形のイベント `[:migsvtree, <name>, :start | :stop | :exception]` を出す。
+migsvtree では `:telemetry` は optional な依存なので、使うアプリが自分で足す
+（`{:telemetry, "~> 1.0"}`）。足さなければイベントは出ない。AtomVM では
+telemetry のアプリが起動しないので、足さないこと。
+
+| 関数 | `<name>` | `:start` の metadata | `:stop` で足されるもの |
+| --- | --- | --- | --- |
+| `SupTree.migrate_out/4` | `:migrate_out` | `sv_name`、`key` | `result`（`:ok` / `:error`） |
+| `SupTree.await_handoff/3` | `:await_handoff` | `key` | `result`、`modules_loaded`（ロードできたモジュールの数） |
+| `SupTree.start_link/1,2` | `:start_link` | `sv_name`、`reset`（`reset:` が空でない map か） | `result` |
+
+- `result: :error` のときは、`{:error, reason}` の `reason` が `reason` に入る。
+- `:stop` と `:exception` には `duration`（native time unit）が入る。
+  `:exception` には、`:telemetry.span/3` の決まりどおり `kind`、`reason`、
+  `stacktrace` が入る。
+- `resume/3` では `:await_handoff` と `:start_link` が出る。`start_link/2` の
+  span は、`reset:` の状態の書き込みとツリーの起動の両方を含む。
+- イベントを出しても、戻り値と動きは変わらない。
+- handler は呼んだプロセスの中で同期的に動く（`migrate_out/4` なら、ツリーの
+  外からツリーを動かすプロセス）。重い処理はせず、例えば別のプロセスに
+  `GenServer.cast/2` するだけにする。
+
 ## ESP32（AtomVM）で使うとき
 
 - **受け取れる値は 1 つ約 3.9 KB まで**。zenoh-pico の既定の

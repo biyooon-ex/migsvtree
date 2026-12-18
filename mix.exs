@@ -4,7 +4,7 @@ defmodule MigSVtree.MixProject do
   def project do
     [
       app: :migsvtree,
-      version: "0.3.0",
+      version: "0.3.1",
       elixir: "~> 1.20",
       start_permanent: Mix.env() == :prod,
       elixirc_paths: elixirc_paths(Mix.env()),
@@ -35,6 +35,9 @@ defmodule MigSVtree.MixProject do
       {:zenohex, "~> 0.10", optional: true},
       # Same version as bns and the AtomVM firmware.
       {:zenohex_pico, "== 0.1.0-alpha.5", optional: true},
+      # Telemetry events (MigSVtree.SupTree). Optional so that AtomVM builds,
+      # where the telemetry application is not started, leave it out.
+      {:telemetry, "~> 1.0", optional: true},
       {:ex_doc, "~> 0.40", only: :dev, runtime: false}
     ]
   end

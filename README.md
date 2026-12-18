@@ -290,6 +290,30 @@ DynamicSupervisor recognized, `use MigSVtree.DynSVhook` in it and pass that
 module as the second argument (see `test/support/dyn_sv_test.ex`). This does
 not work on AtomVM (next section).
 
+## Telemetry
+
+If your application has `:telemetry` in its deps, migsvtree emits
+`:telemetry.span/3` events: `[:migsvtree, <name>, :start | :stop | :exception]`.
+`:telemetry` is an optional dependency of migsvtree, so add it yourself
+(`{:telemetry, "~> 1.0"}`). Without it, no events are emitted. Do not add it on
+AtomVM: the telemetry application is not started there.
+
+| Function | `<name>` | `:start` metadata | Added in `:stop` |
+| --- | --- | --- | --- |
+| `SupTree.migrate_out/4` | `:migrate_out` | `sv_name`, `key` | `result` (`:ok` / `:error`) |
+| `SupTree.await_handoff/3` | `:await_handoff` | `key` | `result`, `modules_loaded` (modules actually loaded) |
+| `SupTree.start_link/1,2` | `:start_link` | `sv_name`, `reset` (whether `reset:` is a non-empty map) | `result` |
+
+- With `result: :error`, the `reason` of `{:error, reason}` is in `reason`.
+- `:stop` and `:exception` carry `duration` (native time unit). `:exception`
+  carries `kind`, `reason` and `stacktrace`, as usual for `:telemetry.span/3`.
+- `resume/3` emits `:await_handoff` and `:start_link`. The span of
+  `start_link/2` covers both writing the `reset:` states and starting the tree.
+- Emitting events does not change the return values or the behavior.
+- Handlers run synchronously in the calling process (for `migrate_out/4`, the
+  process outside the tree that moves it). Keep them light; for example, only
+  `GenServer.cast/2` to another process.
+
 ## On ESP32 (AtomVM)
 
 - **A single value received can be at most about 3.9 KB.** Because of
