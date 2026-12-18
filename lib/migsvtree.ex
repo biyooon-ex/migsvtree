@@ -5,7 +5,8 @@ defmodule MigSVtree do
   構築のための `MigSVtree.SupTree` などを提供するユーティリティ群。
 
   `MigSVtree.Handoff` はこのライブラリの Application からは自動起動されない。
-  利用側のアプリケーションが自身の Supervisor tree に `MigSVtree.Handoff` を
-  子として明示的に追加すること。
+  利用側のアプリケーションが Zenoh セッションを開いて bns を起動し、自身の
+  Supervisor tree に `MigSVtree.Handoff` を子として追加すること
+  (`MigSVtree.Handoff` の moduledoc を参照)。
   """
 end

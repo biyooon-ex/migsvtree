@@ -7,9 +7,9 @@ defmodule MigSVtree.Application do
 
   @impl true
   def start(_type, _args) do
-    # MigSVtree.Handoff opens a Zenoh session on init, so it is intentionally
-    # NOT started here. Consuming applications add it to their own
-    # supervision tree only when they actually need it.
+    # MigSVtree.Handoff needs the application's Zenoh session and bns, so it
+    # is not started here. Applications put it in their own supervision tree,
+    # after the process that holds the session (see MigSVtree.Handoff).
     children = []
 
     # See https://hexdocs.pm/elixir/Supervisor.html

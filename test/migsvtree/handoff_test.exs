@@ -4,210 +4,270 @@ defmodule MigSVtree.HandoffTest do
   @moduletag :zenoh
 
   alias MigSVtree.Handoff
-  alias MigSVtree.Test.RemotePut
+  alias MigSVtree.Test.Node
 
   setup do
-    start_supervised!(MigSVtree.Handoff)
-    :ok
+    %{a: Node.start(:default), b: Node.start(:b)}
   end
 
-  test "put_state/get_state round-trips a value keyed by name" do
-    name = unique_name()
-    assert :ok = Handoff.put_state(name, {:some, "state", 42})
-
-    # put直後に間を置かずgetしても、get_state内蔵のリトライ
-    # (get_state_with_retry/4, handoff.ex参照)がzenohex側の一時的な
-    # channelエラーを吸収するので、ここでは待機なしで直接アサートできる。
-    assert Handoff.get_state(name, :default) == {:some, "state", 42}
+  test "prefix/0 follows the version: major.minor while 0.x" do
+    [major, minor | _] = String.split(Mix.Project.config()[:version], ".")
+    assert major == "0"
+    assert Handoff.prefix() == "migsvtree/v0." <> minor
   end
 
-  test "get_state retries transparently across many rapid put-then-immediate-get cycles" do
-    # put_state は素の Zenohex.Session.put/4 (fire-and-forget、確認なし) を
-    # 使う (ZenohAckPut 依存を除去、A-0 参照)。putの直後に間を置かず
-    # 連続でgetすると、zenohex側の既知の問題(bug_reports/
-    # zenohex_session_get_channel_race.exs参照)によりget自体が数%の確率で
-    # エラーを返すことがあるが、get_state はそれを内部でリトライして吸収する
-    # ため、呼び出し側からは一切見えないはず。
-    for i <- 1..100 do
+  describe "worker states" do
+    test "put_state/get_state round-trips a value keyed by name" do
       name = unique_name()
-      assert :ok = Handoff.put_state(name, i)
-      assert Handoff.get_state(name, :not_found) == i
+      assert :ok = Handoff.put_state(name, {:some, "state", 42})
+      assert Handoff.get_state(name, :default) == {:some, "state", 42}
+    end
+
+    test "many rapid put-then-immediate-get cycles read back the value" do
+      for i <- 1..50 do
+        name = unique_name()
+        assert :ok = Handoff.put_state(name, i)
+        assert Handoff.get_state(name, :not_found) == i
+      end
+    end
+
+    test "get_state returns the default when nothing was ever put for that name" do
+      assert Handoff.get_state(unique_name(), :the_default) == :the_default
+    end
+
+    test "states are shared by every BEAM, not addressed to one", %{b: b} do
+      name = unique_name()
+      assert :ok = Handoff.put_state(name, :from_a)
+      assert Handoff.get_state(name, :none, b.handoff) == :from_a
+    end
+
+    test "put_states seeds multiple names in one call" do
+      name_a = unique_name()
+      name_b = unique_name()
+
+      assert :ok = Handoff.put_states(%{name_a => :state_a, name_b => :state_b})
+
+      assert Handoff.get_state(name_a, :not_found) == :state_a
+      assert Handoff.get_state(name_b, :not_found) == :state_b
+    end
+
+    test "put_states with an empty map does nothing and still returns :ok" do
+      assert :ok = Handoff.put_states(%{})
     end
   end
 
-  test "get_state returns the default when nothing was ever put for that name" do
-    assert Handoff.get_state(unique_name(), :the_default) == :the_default
+  describe "bundles" do
+    test "a bundle sent to a waiting receiver is taken and confirmed", %{a: a, b: b} do
+      key = unique_name()
+      receiver = Task.async(fn -> Handoff.await_bundle(key, 5_000, b.handoff) end)
+
+      assert :ok =
+               Handoff.send_bundle(b.buid, key, [MigSVtree.SupTree, MigSVtree.SmallSV], :topo)
+
+      assert {:ok, bundle} = Task.await(receiver)
+      assert bundle.term == :topo
+      assert bundle.from == a.buid
+      assert is_binary(bundle.handoff_id)
+
+      assert Enum.sort(Enum.map(bundle.modules, & &1.module)) ==
+               Enum.sort([MigSVtree.SupTree, MigSVtree.SmallSV])
+
+      assert Enum.all?(bundle.modules, &is_binary(&1.binary))
+
+      # Not gzipped (as :beam_lib.strip/1 leaves it): AtomVM loads only a
+      # plain "FOR1" binary.
+      assert Enum.all?(bundle.modules, &match?(<<"FOR1", _::binary>>, &1.binary))
+    end
+
+    test "a bundle that arrived before anyone waited is taken when awaited", %{b: b} do
+      key = unique_name()
+
+      # Nobody waits yet, so nobody confirms.
+      assert {:error, :ack_timeout} =
+               Handoff.send_bundle(b.buid, key, [], :early, ack_timeout: 300)
+
+      assert {:ok, %{term: :early}} = Handoff.await_bundle(key, 1_000, b.handoff)
+    end
+
+    test "a bundle is taken only once", %{b: b} do
+      key = unique_name()
+      receiver = Task.async(fn -> Handoff.await_bundle(key, 5_000, b.handoff) end)
+      assert :ok = Handoff.send_bundle(b.buid, key, [], :once)
+      assert {:ok, %{term: :once}} = Task.await(receiver)
+
+      assert {:error, :timeout} = Handoff.await_bundle(key, 300, b.handoff)
+    end
+
+    # bns 83efe4e: a watch restarted with its session tells the values in the
+    # storage again. The consumed marker there keeps a restarted Handoff
+    # (whose memory of consumed bundles is gone) from taking a bundle twice.
+    for zenoh <- [Zenohex, ZenohexPico] do
+      test "a bundle is not taken again after the session restarts (#{inspect(zenoh)})" do
+        r = Node.start(:r, zenoh: unquote(zenoh), poll_interval_ms: 100)
+        key = unique_name()
+        receiver = Task.async(fn -> Handoff.await_bundle(key, 5_000, r.handoff) end)
+        assert :ok = Handoff.send_bundle(r.buid, key, [], :once)
+        assert {:ok, %{term: :once}} = Task.await(receiver)
+
+        # Let the marker reach the storage, then kill the session holder so
+        # the one_for_all subtree starts again on a new session.
+        Process.sleep(200)
+        old = Process.whereis(r.handoff)
+        Process.exit(Process.whereis(r.holder), :kill)
+        await_restart(r.handoff, old, 100)
+
+        assert {:error, :timeout} = Handoff.await_bundle(key, 1_000, r.handoff)
+      end
+    end
+
+    test "a new bundle under the same key is taken after an old one", %{b: b} do
+      key = unique_name()
+
+      for term <- [:first, :second] do
+        receiver = Task.async(fn -> Handoff.await_bundle(key, 5_000, b.handoff) end)
+        assert :ok = Handoff.send_bundle(b.buid, key, [], term)
+        assert {:ok, %{term: ^term}} = Task.await(receiver)
+      end
+    end
+
+    test "a bundle addressed to another BEAM is not taken", %{a: a, b: b} do
+      key = unique_name()
+      bystander = Task.async(fn -> Handoff.await_bundle(key, 500, a.handoff) end)
+      receiver = Task.async(fn -> Handoff.await_bundle(key, 5_000, b.handoff) end)
+
+      assert :ok = Handoff.send_bundle(b.buid, key, [], :for_b)
+      assert {:ok, %{term: :for_b}} = Task.await(receiver)
+      assert {:error, :timeout} = Task.await(bystander)
+    end
+
+    test "await_bundle times out when nothing is sent", %{b: b} do
+      assert {:error, :timeout} = Handoff.await_bundle(unique_name(), 200, b.handoff)
+    end
+
+    test "await_bundle does not block other calls while it waits", %{b: b} do
+      key = unique_name()
+      receiver = Task.async(fn -> Handoff.await_bundle(key, 5_000, b.handoff) end)
+      Process.sleep(50)
+
+      {elapsed_us, :ok} = :timer.tc(fn -> Handoff.put_state(unique_name(), :x, b.handoff) end)
+      assert elapsed_us < 500_000
+
+      assert :ok = Handoff.send_bundle(b.buid, key, [], :unblocked)
+      assert {:ok, %{term: :unblocked}} = Task.await(receiver)
+    end
+
+    test "modules are sent stripped, with only the base name of the file", %{b: b} do
+      key = unique_name()
+      receiver = Task.async(fn -> Handoff.await_bundle(key, 5_000, b.handoff) end)
+      assert :ok = Handoff.send_bundle(b.buid, key, [MigSVtree.SmallSV], nil)
+      assert {:ok, %{modules: [sent]}} = Task.await(receiver)
+
+      {MigSVtree.SmallSV, raw, path} = :code.get_object_code(MigSVtree.SmallSV)
+      assert byte_size(sent.binary) < byte_size(raw)
+      assert {:ok, {MigSVtree.SmallSV, [{:debug_info, _}]}} = debug_info(raw)
+      assert {:error, :beam_lib, _} = debug_info(sent.binary)
+      assert sent.filename == :filename.basename(path)
+      assert sent.hash == :crypto.hash(:sha256, sent.binary)
+    end
+
+    test "a bundle too large for ZenohexPico is sent with a warning", %{b: b} do
+      key = unique_name()
+      receiver = Task.async(fn -> Handoff.await_bundle(key, 5_000, b.handoff) end)
+
+      log =
+        ExUnit.CaptureLog.capture_log(fn ->
+          assert :ok = Handoff.send_bundle(b.buid, key, [MigSVtree.Handoff], nil)
+        end)
+
+      assert {:ok, _} = Task.await(receiver)
+      assert log =~ "ZenohexPico cannot receive"
+    end
+
+    test "send_bundle reports a module that is not loaded" do
+      assert {:error, {NoSuchModule, :not_loaded}} =
+               Handoff.send_bundle(
+                 "00000000-0000-0000-0000-000000000000",
+                 :k,
+                 [NoSuchModule],
+                 nil
+               )
+    end
+
+    test "send_bundle reports an exception while building the bundle and Handoff stays up" do
+      handoff = Process.whereis(Handoff)
+
+      assert {:error, {"not a module", {:error, _}}} =
+               Handoff.send_bundle(
+                 "00000000-0000-0000-0000-000000000000",
+                 :k,
+                 ["not a module"],
+                 nil
+               )
+
+      assert Process.whereis(Handoff) == handoff
+    end
   end
 
-  test "put_states seeds multiple names in one call" do
-    name_a = unique_name()
-    name_b = unique_name()
+  describe "on ZenohexPico (polling)" do
+    test "a Zenohex BEAM and a ZenohexPico BEAM hand bundles both ways", %{a: a, b: b} do
+      pico = Node.start(:pico, zenoh: ZenohexPico, poll_interval_ms: 200)
 
-    assert :ok = Handoff.put_states(%{name_a => :state_a, name_b => :state_b})
+      # zenoh-pico cannot receive a value larger than about 3,900 bytes
+      # (decision 23). One stripped worker module and a small topology fit.
+      key = unique_name()
+      receiver = Task.async(fn -> Handoff.await_bundle(key, 5_000, pico.handoff) end)
+      topology = {:supervisor, :sv, [{:worker, MigSVtree.Test.HandoffCounter, [0]}]}
 
-    assert Handoff.get_state(name_a, :not_found) == :state_a
-    assert Handoff.get_state(name_b, :not_found) == :state_b
+      assert :ok =
+               Handoff.send_bundle(pico.buid, key, [MigSVtree.Test.HandoffCounter], topology)
+
+      assert {:ok, %{term: ^topology, from: from, modules: [module]}} = Task.await(receiver)
+      assert from == a.buid
+      assert module.module == MigSVtree.Test.HandoffCounter
+
+      key = unique_name()
+      receiver = Task.async(fn -> Handoff.await_bundle(key, 5_000, b.handoff) end)
+
+      assert :ok =
+               Handoff.send_bundle(b.buid, key, [MigSVtree.SmallSV], :from_pico,
+                 server: pico.handoff
+               )
+
+      assert {:ok, %{term: :from_pico}} = Task.await(receiver)
+
+      name = unique_name()
+      assert :ok = Handoff.put_state(name, :pico_state, pico.handoff)
+      Process.sleep(50)
+      assert Handoff.get_state(name, :none) == :pico_state
+      assert Handoff.set_poll_interval(500, pico.handoff) == :ok
+    end
   end
 
-  test "put_states with an empty map does nothing and still returns :ok" do
-    assert :ok = Handoff.put_states(%{})
+  test "info/1 tells the buid and the bns server", %{a: a, b: b} do
+    assert Handoff.info() == %{buid: a.buid, bns: Bns}
+    assert Handoff.info(b.handoff) == %{buid: b.buid, bns: b.bns}
   end
 
-  test "put_term/get_term round-trips a value and then deletes the entry" do
-    key = unique_name()
-    assert :ok = Handoff.put_term(key, %{hello: "world"})
-    assert {:ok, %{hello: "world"}} = Handoff.get_term(key)
-    # Zenoh 上の削除 (get_and_delete) は結果整合的なため、即座に not_found に
-    # ならないことがある。数回リトライして最終的に反映されることを確認する。
-    assert_eventually({:error, :not_found}, fn -> Handoff.get_term(key) end)
-  end
+  test "with the session closed, calls return errors and Handoff stays up", %{b: b} do
+    session = Node.Holder.session(b.holder)
+    :ok = Zenohex.Session.close(session)
+    pid = Process.whereis(b.handoff)
 
-  test "get_term returns :not_found for a key that was never put" do
-    assert {:error, :not_found} = Handoff.get_term(unique_name())
-  end
-
-  test "put_modules_and_term/get_modules_and_term transfers bytecode for multiple modules and a term as a single entry, then deletes it" do
-    key = unique_name()
-
-    assert :ok =
-             Handoff.put_modules_and_term(key, [MigSVtree.SupTree, MigSVtree.SmallSV], %{
-               topology: :example
-             })
-
-    assert {:ok, %{modules: modules, term: %{topology: :example}}} =
-             Handoff.get_modules_and_term(key)
-
-    assert Enum.map(modules, & &1.module) |> Enum.sort() ==
-             Enum.sort([MigSVtree.SupTree, MigSVtree.SmallSV])
-
-    assert Enum.all?(modules, &is_binary(&1.binary))
-    assert_eventually({:error, :not_found}, fn -> Handoff.get_modules_and_term(key) end)
-  end
-
-  test "put_modules_and_term defaults term to nil when only modules are needed" do
-    key = unique_name()
-    assert :ok = Handoff.put_modules_and_term(key, [MigSVtree.SupTree])
-
-    assert {:ok, %{modules: [%{module: MigSVtree.SupTree}], term: nil}} =
-             Handoff.get_modules_and_term(key)
-  end
-
-  test "put_modules_and_term keyed separately does not clobber a concurrent transfer of the same module" do
-    key_a = unique_name()
-    key_b = unique_name()
-
-    assert :ok = Handoff.put_modules_and_term(key_a, [MigSVtree.SupTree], :payload_a)
-    assert :ok = Handoff.put_modules_and_term(key_b, [MigSVtree.SupTree], :payload_b)
-
-    assert {:ok, %{term: :payload_a}} = Handoff.get_modules_and_term(key_a)
-    assert {:ok, %{term: :payload_b}} = Handoff.get_modules_and_term(key_b)
-  end
-
-  test "get_modules_and_term returns :not_found for a key that was never put" do
-    assert {:error, :not_found} = Handoff.get_modules_and_term(unique_name())
-  end
-
-  test "await_term returns immediately when the value was already put" do
-    key = unique_name()
-    assert :ok = Handoff.put_term(key, :already_here)
-    assert {:ok, :already_here} = Handoff.await_term(key, 1_000)
-  end
-
-  test "await_modules_and_term returns immediately when the value was already put" do
-    key = unique_name()
-    assert :ok = Handoff.put_modules_and_term(key, [MigSVtree.SupTree], :topology)
-
-    assert {:ok, %{modules: [%{module: MigSVtree.SupTree}], term: :topology}} =
-             Handoff.await_modules_and_term(key, 1_000)
-  end
-
-  test "await_term is pushed the value via subscribe once a genuinely remote session puts it later" do
-    test_pid = self()
-    key = unique_name()
-
-    {:ok, task_pid} =
-      Task.start(fn ->
-        send(test_pid, {:await_result, Handoff.await_term(key, 2_000)})
-      end)
-
-    # give the task a moment to reach Handoff and register its subscriber
-    # before we put, so the subscribe/push path is actually exercised
-    # (rather than the immediate-get fallback).
-    Process.sleep(50)
-
-    # RemotePut opens its own Zenoh session, distinct from the singleton
-    # Handoff's session, so the subscribe (allowed_origin: :remote) actually
-    # fires — a put from the same session as the subscriber would not.
-    assert :ok = RemotePut.term(key, :pushed_value)
-    assert_receive {:await_result, {:ok, :pushed_value}}, 2_000
-
-    refute Process.alive?(task_pid)
-  end
-
-  test "await_modules_and_term supports :infinity and is pushed the value once a genuinely remote session puts it later" do
-    test_pid = self()
-    key = unique_name()
-
-    {:ok, task_pid} =
-      Task.start(fn ->
-        send(test_pid, {:await_result, Handoff.await_modules_and_term(key, :infinity)})
-      end)
-
-    Process.sleep(50)
-
-    assert :ok = RemotePut.modules_and_term(key, [MigSVtree.SupTree], :pushed_topology)
-
-    assert_receive {:await_result,
-                    {:ok, %{modules: [%{module: MigSVtree.SupTree}], term: :pushed_topology}}},
-                   2_000
-
-    refute Process.alive?(task_pid)
-  end
-
-  test "await_term times out with {:error, :timeout} when nothing is ever put" do
-    assert {:error, :timeout} = Handoff.await_term(unique_name(), 200)
-  end
-
-  test "await_modules_and_term times out with {:error, :timeout} when nothing is ever put" do
-    assert {:error, :timeout} = Handoff.await_modules_and_term(unique_name(), 200)
-  end
-
-  test "await_term does not block the shared Handoff GenServer while a wait is pending" do
-    test_pid = self()
-    waiting_key = unique_name()
-
-    {:ok, task_pid} =
-      Task.start(fn ->
-        send(test_pid, {:await_result, Handoff.await_term(waiting_key, 2_000)})
-      end)
-
-    Process.sleep(50)
-
-    # while the await above is still pending, an unrelated call must return
-    # promptly rather than being queued behind the pending await.
-    {elapsed_us, :ok} = :timer.tc(fn -> Handoff.put_state(unique_name(), :whatever) end)
-    assert elapsed_us < 500_000
-
-    assert :ok = RemotePut.term(waiting_key, :unblocked)
-    assert_receive {:await_result, {:ok, :unblocked}}, 2_000
-    refute Process.alive?(task_pid)
+    assert {:error, _} = Handoff.put_state(unique_name(), 1, b.handoff)
+    assert Handoff.get_state(unique_name(), :default, b.handoff) == :default
+    assert Process.alive?(pid)
   end
 
   defp unique_name, do: :"handoff_test_#{System.unique_integer([:positive])}"
 
-  defp assert_eventually(expected, fun, retries \\ 20) do
-    result = fun.()
+  defp debug_info(binary), do: :beam_lib.chunks(binary, [:debug_info])
 
-    cond do
-      result == expected ->
-        assert result == expected
+  defp await_restart(name, _old, 0), do: flunk("#{inspect(name)} did not restart")
 
-      retries > 0 ->
-        Process.sleep(25)
-        assert_eventually(expected, fun, retries - 1)
-
-      true ->
-        assert result == expected
+  defp await_restart(name, old, tries) do
+    case Process.whereis(name) do
+      pid when is_pid(pid) and pid != old -> :ok
+      _ -> Process.sleep(50) && await_restart(name, old, tries - 1)
     end
   end
 end

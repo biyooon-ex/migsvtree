@@ -26,7 +26,7 @@ defmodule MigSVtree.MigtreeScenariosTest do
   alias MigSVtree.Test.HandoffCounter
 
   setup do
-    start_supervised!(MigSVtree.Handoff)
+    MigSVtree.Test.Node.start(:default)
     :ok
   end
 
@@ -161,7 +161,11 @@ defmodule MigSVtree.MigtreeScenariosTest do
     end
   end
 
-  test "test15: SupTree.put_handoff/2 and await_handoff/2 hand off a whole tree's topology and referenced modules as one atomic operation, then rebuild it, for every static/dynamic combination of root and mid" do
+  test "test15: SupTree.put_handoff/3 and await_handoff/3 hand off a whole tree's topology and referenced modules as one operation, then rebuild it, for every static/dynamic combination of root and mid" do
+    # 受け取り側の BEAM(:bar 役)。宛先は buid で決まるので、別の buid を持つ
+    # ノードをもう1つ同じ BEAM の中に立てる。
+    bar = MigSVtree.Test.Node.start(:bar)
+
     for root_kind <- [:supervisor, :dynsupervisor], mid_kind <- [:supervisor, :dynsupervisor] do
       root_name = unique_name()
       mid_name = unique_name()
@@ -182,15 +186,17 @@ defmodule MigSVtree.MigtreeScenariosTest do
             ]}
          ]}
 
-      # :afo 役: 送る側は topology を渡すだけで良い。そこで参照されている
-      # モジュール (ここでは HandoffCounter) は SupTree.put_handoff/2 が
-      # 自動的に集めて一緒に送る。
-      assert :ok = SupTree.put_handoff(handoff_key, topology)
+      # :bar 役: 先に待ち受ける。モジュールのロードも SupTree.await_handoff/3 が
+      # 内部でやってくれる。
+      receiver =
+        Task.async(fn -> SupTree.await_handoff(handoff_key, 5_000, handoff: bar.handoff) end)
 
-      # :bar 役: 受け取る側はモジュールのロードも SupTree.await_handoff/2 が
-      # 内部でやってくれるので、返ってきた topology をそのまま
-      # SupTree.start_link/1 に渡すだけで良い。
-      assert {:ok, received_topology} = SupTree.await_handoff(handoff_key, 1_000)
+      # :afo 役: topology を渡すだけで、参照されているモジュール (ここでは
+      # HandoffCounter) は SupTree.put_handoff/3 が自動的に集めて一緒に送る。
+      # 受け取り側が受け取ったことを確かめてから返る。
+      assert :ok = SupTree.put_handoff(handoff_key, topology, to: bar.blid)
+
+      assert {:ok, received_topology} = Task.await(receiver)
       assert received_topology == topology
 
       {:ok, root_pid} = SupTree.start_link(received_topology)
@@ -198,9 +204,8 @@ defmodule MigSVtree.MigtreeScenariosTest do
       assert HandoffCounter.bump(leaf_name) == 1
       assert HandoffCounter.value(leaf_name) == 1
 
-      # 元のデモ (test15_loop) 同様、次のイテレーションで再び
-      # :code.purge(HandoffCounter) するより前に、その古いコードを実行中の
-      # プロセスを (グレースフルシャットダウンで) 確実に居なくしておく。
+      # 次のイテレーションで再び :code.purge(HandoffCounter) するより前に、
+      # その古いコードを実行中のプロセスを確実に居なくしておく。
       Supervisor.stop(root_pid)
     end
   end
