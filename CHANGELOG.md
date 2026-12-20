@@ -1,5 +1,14 @@
 # Changelog
 
+## v0.3.2 (2026-12-20)
+
+### Fixed
+
+- `MigSVtree.SupTree.await_handoff/3` (and `resume/3`) crashed with `undef` on
+  AtomVM when a handoff arrived, because AtomVM has no `Enum.count/2`. The
+  handoff was already marked as received by then, so the tree was lost: it ran
+  on neither BEAM. This came in with the telemetry events of v0.3.1.
+
 ## v0.3.1 (2026-12-18)
 
 ### Added
@@ -12,6 +21,7 @@
   (@nishiuchikazuma), brought up to date with 0.3.
 - `:telemetry` is an optional dependency: events are emitted only when the
   application has it. Return values and behavior do not change.
+
 ## v0.3.0 (2026-12-16)
 
 First release on Hex. The API is the same as v0.2.3.

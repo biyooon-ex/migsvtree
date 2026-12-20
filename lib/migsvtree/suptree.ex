@@ -247,7 +247,8 @@ defmodule MigSVtree.SupTree do
   defp do_await_handoff(key, timeout, opts) do
     case MigSVtree.Handoff.await_bundle(key, timeout, handoff(opts)) do
       {:ok, %{modules: modules, term: topology}} ->
-        loaded = Enum.count(modules, &load_module/1)
+        # AtomVM has no Enum.count/2.
+        loaded = length(Enum.filter(modules, &load_module/1))
         {{:ok, topology}, loaded}
 
       {:error, reason} ->
@@ -356,6 +357,9 @@ defmodule MigSVtree.SupTree do
   @doc """
   実行中のSV tree(`start_link/1`で組み立てたもの)を、そのルートのpidまたは
   登録名から辿って`node_spec()`を自動的に組み立て直す。
+
+  AtomVMでは動かない(`:supervisor.get_childspec/2`などが無い)。AtomVMでは
+  topologyを引数として渡すこと。
 
   静的な`:supervisor`ノード配下のworkerは、OTP標準の
   `:supervisor.get_childspec/2`(OTP 22+)で元の`child_spec`(`id`・`start:
